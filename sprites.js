@@ -1,0 +1,1054 @@
+// Procedural pixel-art sprite engine for Pixel Toybox Sandbox
+// Features:
+//  - 3D Normal-Mapped Dynamic Lighting for EVERY object:
+//      * Chiseled Ceramic Pots (3 crack stages + glowing fire-inside-pot interior for Fire Pots!)
+//      * 2-Layer Dithered Bouncy Balls (dynamic squash & stretch)
+//      * Wooden Crates (live 1px burning + darker charcoal-grey charred wood + 3D beveled frame lighting!)
+//      * Heavy Iron Blocks (3D riveted steel bevels + metallic specular sheen!)
+//      * Coil Spring Pads (lit dynamically from scene lights!)
+//  - True Voronoi-sliced ceramic pot shards
+//  - Overhead hanging pixel-art workshop lamp (ON / OFF)
+
+window.Sprites = (() => {
+  function makeCanvas(w, h) {
+    const c = document.createElement("canvas");
+    c.width = w;
+    c.height = h;
+    const ctx = c.getContext("2d");
+    ctx.imageSmoothingEnabled = false;
+    return { c, ctx };
+  }
+
+  function renderMap(rows, palette) {
+    const h = rows.length;
+    const w = rows[0].length;
+    const { c, ctx } = makeCanvas(w, h);
+    for (let y = 0; y < h; y++) {
+      const row = rows[y];
+      for (let x = 0; x < w; x++) {
+        const col = palette[row[x]];
+        if (col) {
+          ctx.fillStyle = col;
+          ctx.fillRect(x, y, 1, 1);
+        }
+      }
+    }
+    return c;
+  }
+
+  // Helper: transform world light vector into local rotated object frame
+  function toLocalLight(light, angle) {
+    const wlx = light ? light.lx : 0.0;
+    const wly = light ? light.ly : -0.75;
+    const wlz = light ? light.lz : 0.66;
+    const intensity = light ? light.intensity : 1.0;
+
+    const c = Math.cos(-angle);
+    const s = Math.sin(-angle);
+    const lx = wlx * c - wly * s;
+    const ly = wlx * s + wly * c;
+    const lz = wlz;
+
+    let hx = lx, hy = ly, hz = lz + 1.0;
+    const hLen = Math.hypot(hx, hy, hz) || 1;
+    return { lx, ly, lz, hx: hx / hLen, hy: hy / hLen, hz: hz / hLen, intensity };
+  }
+
+  function pickDitheredRamp(ramp, val, x, y) {
+    const clamped = Math.max(0, Math.min(1, val));
+    const scaled = clamped * (ramp.length - 1);
+    let idx = Math.floor(scaled);
+    const frac = scaled - idx;
+    if (idx < ramp.length - 1) {
+      if (frac > 0.72) idx += 1;
+      else if (frac > 0.28 && ((x + y) & 1) === 0) idx += 1;
+    }
+    return ramp[idx];
+  }
+
+  // =========================================================================
+  // 1. CHISELED 32x32 CERAMIC POT + GLOWING FIRE-IN-POT + SPLIT SHARDS
+  // =========================================================================
+  const POT_PALETTE = {
+    ".": null,
+    "0": "#24141a",
+    "1": "#442222",
+    "2": "#6a3026",
+    "3": "#94452e",
+    "4": "#bc603a",
+    "5": "#db824e",
+    "6": "#f2ac70",
+    "7": "#ffe0b8",
+    "k": "#1c0e14",
+  };
+
+  const POT_BASE_ROWS = [
+    "................................",
+    "................................",
+    "......00000000000000000000......",
+    ".....0666666665555555444330.....",
+    "....067655444444444444433320....",
+    "....056542111111111111123320....",
+    "....055421100000000001112320....",
+    "....045421000000000000112320....",
+    "....044432111111111111223320....",
+    "....034555444444444433333220....",
+    ".....0234444444444333332220.....",
+    ".....0222223333333322222110.....",
+    "....034444444444433333222110....",
+    "...04566554444444433333221110...",
+    "...04577655444444433333221110...",
+    "...03222222222222222211111110...",
+    "...04555555554444444433332210...",
+    "...04424442444244423331333120...",
+    "...04252425242524242313131210...",
+    "...03454445444544443332333210...",
+    "...02222222222222222211111110...",
+    "...03555555544444444333322110...",
+    "...03444444444443333322211110...",
+    "...02344444444433333222211110...",
+    "...02334444443333332222111110...",
+    "...02233333333332222221111110...",
+    "....012222222222222211111110....",
+    ".....0111222222222111111110.....",
+    "......00111111111111111100......",
+    "........0000000000000000........",
+    "................................",
+    "................................",
+  ];
+
+  function applyCracks(rows, coords) {
+    const out = rows.map((r) => r.split(""));
+    for (const [x, y] of coords) {
+      if (out[y] && out[y][x] && out[y][x] !== ".") {
+        out[y][x] = "k";
+      }
+    }
+    return out.map((r) => r.join(""));
+  }
+
+  const CRACK_1 = [
+    [18, 9], [19, 10], [18, 11], [19, 12], [20, 13], [19, 14], [19, 15], [20, 16], [21, 17],
+  ];
+  const CRACK_2 = [
+    ...CRACK_1,
+    [20, 18], [19, 19], [18, 20], [18, 21], [19, 22], [18, 23],
+    [10, 12], [11, 13], [11, 14], [12, 15], [13, 16], [12, 17], [11, 18], [12, 19], [11, 20], [10, 21],
+    [16, 13], [17, 13],
+  ];
+
+  const potSprites = [
+    renderMap(POT_BASE_ROWS, POT_PALETTE),
+    renderMap(applyCracks(POT_BASE_ROWS, CRACK_1), POT_PALETTE),
+    renderMap(applyCracks(POT_BASE_ROWS, CRACK_2), POT_PALETTE),
+  ];
+
+  const POT_RAMP_RGB = [
+    [68, 34, 34],
+    [106, 48, 38],
+    [148, 69, 46],
+    [188, 96, 58],
+    [219, 130, 78],
+    [242, 172, 112],
+  ];
+  const POT_SPEC_RGB = [255, 224, 184];
+  const POT_OUTLINE_RGB = [36, 20, 26];
+  const POT_CRACK_RGB = [28, 14, 20];
+
+  function buildPotNormalPixels(rows) {
+    const pixels = [];
+    for (let y = 0; y < 32; y++) {
+      for (let x = 0; x < 32; x++) {
+        const ch = rows[y][x];
+        if (ch === ".") continue;
+
+        // Hollow interior mouth cavity (including the pitch-black "0" pit inside y=6..7, x=10..21!)
+        if (y >= 5 && y <= 8 && x >= 7 && x <= 24 && (ch === "0" || ch === "1" || (y >= 6 && y <= 7 && ch === "2" && x >= 8 && x <= 23))) {
+          const depth = ch === "0" ? 1.0 : ch === "1" ? 0.65 : 0.35;
+          pixels.push({ x, y, kind: "interior", depth, nx: (15.5 - x) * 0.04, ny: 0.4, nz: 0.5 });
+          continue;
+        }
+        if (ch === "0") {
+          pixels.push({ x, y, kind: "outline" });
+          continue;
+        }
+        if (ch === "k") {
+          pixels.push({ x, y, kind: "crack" });
+          continue;
+        }
+
+        const u = Math.max(-1, Math.min(1, (x - 15.5) / 11.8));
+        let nx = Math.sign(u) * Math.pow(Math.abs(u), 1.32) * 0.88;
+        let ny = 0.0;
+        let ao = 1.0;
+        let gloss = 0.85;
+        let nearMouth = false;
+
+        if (y <= 10) {
+          ny = (y - 6.2) / 4.2;
+          if (y <= 4) {
+            ny = -0.72;
+            gloss = 1.05;
+            nearMouth = x >= 6 && x <= 25;
+          } else if (y >= 9) {
+            ny = 0.32;
+            nearMouth = x >= 7 && x <= 24;
+          } else {
+            nearMouth = true;
+          }
+          if (y >= 5 && y <= 8 && x >= 6 && x <= 25 && (x <= 9 || x >= 22)) {
+            ao = 0.92;
+          }
+        } else if (y === 11) {
+          ny = 0.45;
+          ao = 0.62;
+          gloss = 0.35;
+        } else if (y <= 14) {
+          ny = -0.52 + (y - 12) * 0.18;
+          gloss = 1.12;
+        } else if (y <= 21) {
+          ny = 0.0;
+          gloss = 0.45;
+          if (y === 15 || y === 20) {
+            ny = 0.68;
+            ao = 0.58;
+            gloss = 0.15;
+          } else if (y === 16 || y === 21) {
+            ny = -0.48;
+            ao = 1.06;
+            gloss = 0.72;
+          } else {
+            const isNotch =
+              (y === 17 && (ch === "2" || ch === "1")) ||
+              (y === 18 && (ch === "2" || ch === "1"));
+            const isBevel =
+              (y === 18 && (ch === "5" || ch === "4" || ch === "3") && x > 5 && x < 26 && (rows[17][x] === "2" || rows[17][x] === "1")) ||
+              (y === 19 && (ch === "5" || ((rows[18][x] === "5" || rows[18][x] === "4" || rows[18][x] === "3") && (rows[17][x] === "2" || rows[17][x] === "1"))));
+            if (isNotch) {
+              ny = 0.72; ao = 0.55; gloss = 0.12;
+            } else if (isBevel) {
+              ny = -0.52; ao = 1.08; gloss = 0.65;
+            }
+          }
+        } else if (y <= 24) {
+          ny = (y - 21) * 0.12;
+          gloss = 0.65;
+        } else {
+          ny = 0.42 + (y - 25) * 0.18;
+          ao = 0.85 - (y - 25) * 0.08;
+          gloss = 0.35;
+        }
+
+        const nxy2 = nx * nx + ny * ny;
+        const nz = nxy2 < 0.96 ? Math.sqrt(1 - nxy2) : 0.2;
+        const invLen = 1 / Math.hypot(nx, ny, nz);
+        pixels.push({
+          x, y, kind: "clay",
+          nx: nx * invLen, ny: ny * invLen, nz: nz * invLen,
+          ao, gloss, nearMouth,
+        });
+      }
+    }
+    return pixels;
+  }
+
+  const potNormalStages = [
+    buildPotNormalPixels(POT_BASE_ROWS),
+    buildPotNormalPixels(applyCracks(POT_BASE_ROWS, CRACK_1)),
+    buildPotNormalPixels(applyCracks(POT_BASE_ROWS, CRACK_2)),
+  ];
+
+  const potScratch = makeCanvas(32, 32);
+  const potScratchImg = potScratch.ctx.createImageData(32, 32);
+
+  // Draw dynamically lit pot; if isFirePot, renders glowing embers & flames INSIDE the hollow mouth!
+  function drawLitPot(ctx, x, y, angle, damageStage, light, isFirePot = false, time = 0) {
+    const pixels = potNormalStages[damageStage] || potNormalStages[0];
+    const data = potScratchImg.data;
+    data.fill(0);
+
+    const { lx, ly, lz, hx, hy, hz, intensity } = toLocalLight(light, angle);
+    const flickerTick = Math.floor(time * 14);
+
+    for (let i = 0; i < pixels.length; i++) {
+      const p = pixels[i];
+      const off = (p.y * 32 + p.x) * 4;
+      let rgb;
+
+      if (p.kind === "outline") {
+        rgb = POT_OUTLINE_RGB;
+      } else if (p.kind === "crack") {
+        rgb = POT_CRACK_RGB;
+      } else if (p.kind === "interior") {
+        if (isFirePot) {
+          // Glowing fire burning right INSIDE the ceramic pot cavity!
+          const distCenter = Math.abs(p.x - 15.5) / 7.5;
+          const wave = Math.sin(p.x * 0.9 + time * 15 + p.y * 0.6) * 0.22;
+          const heat = p.depth * (1.15 - distCenter * 0.55) + wave;
+          if (heat > 0.85) rgb = [255, 248, 200];      // White-hot core inside pot
+          else if (heat > 0.58) rgb = [255, 198, 46];  // Bright gold
+          else if (heat > 0.34) rgb = [244, 102, 28];  // Fiery orange
+          else rgb = [184, 38, 36];                    // Deep ember glow on inner walls
+        } else {
+          const bounce = (p.nx * lx + p.ny * ly + p.nz * lz) * intensity;
+          rgb = bounce > 0.35 && p.depth < 0.9 ? POT_RAMP_RGB[0] : POT_CRACK_RGB;
+        }
+      } else {
+        let ndotl = (p.nx * lx + p.ny * ly + p.nz * lz) * p.ao;
+        const ndoth = p.nx * hx + p.ny * hy + p.nz * hz;
+
+        // Fire inside the pot illuminates the rim lip warmly from within!
+        let innerGlow = 0;
+        if (isFirePot && p.nearMouth) {
+          const dMouth = Math.abs(p.x - 15.5) / 11.0;
+          innerGlow = Math.max(0, (1 - dMouth * 0.7) * (0.34 + ((p.x + flickerTick) & 1) * 0.08));
+        }
+
+        if (intensity > 0.32 && p.gloss >= 0.85 && ndoth * p.gloss > 0.935) {
+          rgb = POT_SPEC_RGB;
+        } else {
+          const litVal = Math.max(
+            0,
+            Math.min(1, (ndotl * 0.56 + 0.48) * Math.min(1.18, 0.28 + intensity * 0.85) + innerGlow)
+          );
+          rgb = pickDitheredRamp(POT_RAMP_RGB, litVal, p.x, p.y);
+        }
+      }
+
+      data[off] = rgb[0];
+      data[off + 1] = rgb[1];
+      data[off + 2] = rgb[2];
+      data[off + 3] = 255;
+    }
+
+    potScratch.ctx.putImageData(potScratchImg, 0, 0);
+    ctx.save();
+    ctx.translate(Math.round(x), Math.round(y));
+    ctx.rotate(angle);
+    ctx.drawImage(potScratch.c, -16, -16);
+    ctx.restore();
+  }
+
+  // Slice the ACTUAL 32x32 chiseled pot into 7 chunky, interlocking fractured pieces
+  function buildSplitPotShards() {
+    const seeds = [
+      { x: 10, y: 6  },
+      { x: 22, y: 7  },
+      { x: 7,  y: 16 },
+      { x: 16, y: 15 },
+      { x: 25, y: 16 },
+      { x: 10, y: 25 },
+      { x: 22, y: 25 },
+    ];
+
+    const owner = Array.from({ length: 32 }, () => new Int8Array(32).fill(-1));
+    for (let y = 0; y < 32; y++) {
+      for (let x = 0; x < 32; x++) {
+        if (POT_BASE_ROWS[y][x] === ".") continue;
+        const jitterX = Math.sin(y * 0.9 + x * 0.4) * 1.4;
+        const jitterY = Math.cos(x * 0.8 - y * 0.5) * 1.4;
+        let best = 0;
+        let bestD = Infinity;
+        for (let k = 0; k < seeds.length; k++) {
+          const dx = (x + jitterX) - seeds[k].x;
+          const dy = (y + jitterY) - seeds[k].y;
+          const d = dx * dx + dy * dy;
+          if (d < bestD) { bestD = d; best = k; }
+        }
+        owner[y][x] = best;
+      }
+    }
+
+    const pieces = [];
+    for (let k = 0; k < seeds.length; k++) {
+      let minX = 32, maxX = -1, minY = 32, maxY = -1;
+      for (let y = 0; y < 32; y++) {
+        for (let x = 0; x < 32; x++) {
+          if (owner[y][x] === k) {
+            if (x < minX) minX = x;
+            if (x > maxX) maxX = x;
+            if (y < minY) minY = y;
+            if (y > maxY) maxY = y;
+          }
+        }
+      }
+      if (maxX < minX) continue;
+
+      const pw = (maxX - minX + 1) + 2;
+      const ph = (maxY - minY + 1) + 2;
+      const { c, ctx } = makeCanvas(pw, ph);
+
+      for (let y = minY; y <= maxY; y++) {
+        for (let x = minX; x <= maxX; x++) {
+          if (owner[y][x] !== k) continue;
+          const ch = POT_BASE_ROWS[y][x];
+          const px = x - minX + 1;
+          const py = y - minY + 1;
+          const onFracture =
+            (x > 0 && owner[y][x - 1] !== k && owner[y][x - 1] !== -1) ||
+            (x < 31 && owner[y][x + 1] !== k && owner[y][x + 1] !== -1) ||
+            (y > 0 && owner[y - 1][x] !== k && owner[y - 1][x] !== -1) ||
+            (y < 31 && owner[y + 1][x] !== k && owner[y + 1][x] !== -1);
+
+          ctx.fillStyle = onFracture ? "#24141a" : POT_PALETTE[ch];
+          ctx.fillRect(px, py, 1, 1);
+        }
+      }
+
+      const cx = (minX + maxX + 1) * 0.5;
+      const cy = (minY + maxY + 1) * 0.5;
+      const r = Math.max(3.5, Math.min(pw, ph) * 0.42);
+      pieces.push({ canvas: c, ox: cx - 16, oy: cy - 16, r });
+    }
+    return pieces;
+  }
+
+  const potShardPieces = buildSplitPotShards();
+
+  // =========================================================================
+  // 2. 2-LAYER DITHERED BOUNCY BALLS (Lit dynamically from real light sources)
+  // =========================================================================
+  const BALL_PALETTES = {
+    red:    { outline: "#2c0e22", shade2: "#761434", shade1: "#b82240", base: "#f44c54", spec: "#ffeee4" },
+    cyan:   { outline: "#0e1c2e", shade2: "#16466e", shade1: "#207ea8", base: "#38c8e8", spec: "#e6fbff" },
+    lime:   { outline: "#122618", shade2: "#225c30", shade1: "#3c9c3c", base: "#6ee058", spec: "#eaffdc" },
+    purple: { outline: "#1e0e2e", shade2: "#501c78", shade1: "#8034b4", base: "#b864f4", spec: "#f6e6ff" },
+  };
+
+  function drawDitheredBall(ctx, cx, cy, baseR, sx, sy, angle, colorKey, light) {
+    const pal = BALL_PALETTES[colorKey] || BALL_PALETTES.red;
+    const rx = baseR * sx;
+    const ry = baseR * sy;
+    const maxR = Math.ceil(Math.max(rx, ry)) + 2;
+    const icx = Math.round(cx);
+    const icy = Math.round(cy);
+    const cosA = Math.cos(-angle);
+    const sinA = Math.sin(-angle);
+
+    const lx = light ? light.lx : 0.0;
+    const ly = light ? light.ly : -0.75;
+    const lz = light ? light.lz : 0.66;
+    const intensity = light ? light.intensity : 1.0;
+
+    let hx = lx, hy = ly, hz = lz + 1.0;
+    const hLen = Math.hypot(hx, hy, hz) || 1;
+    hx /= hLen; hy /= hLen; hz /= hLen;
+
+    const minX = icx - maxR, maxX = icx + maxR;
+    const minY = icy - maxR, maxY = icy + maxR;
+    const w = maxX - minX + 1, h = maxY - minY + 1;
+
+    const inside = new Uint8Array(w * h);
+    for (let j = 0; j < h; j++) {
+      const dy = (minY + j) - cy;
+      for (let i = 0; i < w; i++) {
+        const dx = (minX + i) - cx;
+        const lnx = (dx * cosA - dy * sinA) / rx;
+        const lny = (dx * sinA + dy * cosA) / ry;
+        if (lnx * lnx + lny * lny <= 1.0) inside[j * w + i] = 1;
+      }
+    }
+
+    for (let j = 0; j < h; j++) {
+      const py = minY + j;
+      const dy = py - cy;
+      for (let i = 0; i < w; i++) {
+        const idx = j * w + i;
+        const px = minX + i;
+        if (inside[idx]) {
+          const dx = px - cx;
+          const lnx = (dx * cosA - dy * sinA) / rx;
+          const lny = (dx * sinA + dy * cosA) / ry;
+          const nz = Math.sqrt(Math.max(0, 1.0 - (lnx * lnx + lny * lny)));
+          const wnx = lnx * cosA + lny * sinA;
+          const wny = -lnx * sinA + lny * cosA;
+
+          const ndotl = (wnx * lx + wny * ly + nz * lz) * Math.min(1.25, intensity);
+          const ndoth = wnx * hx + wny * hy + nz * hz;
+          const checker = ((px + py) & 1) === 0;
+
+          let col;
+          if (intensity > 0.30 && ndoth > 0.952) col = pal.spec;
+          else if (ndotl > 0.42) col = pal.base;
+          else if (ndotl > 0.22) col = checker ? pal.base : pal.shade1;
+          else if (ndotl > 0.0) col = pal.shade1;
+          else if (ndotl > -0.20) col = checker ? pal.shade1 : pal.shade2;
+          else col = pal.shade2;
+          ctx.fillStyle = col;
+          ctx.fillRect(px, py, 1, 1);
+        } else {
+          const left = i > 0 && inside[idx - 1];
+          const right = i < w - 1 && inside[idx + 1];
+          const up = j > 0 && inside[idx - w];
+          const down = j < h - 1 && inside[idx + w];
+          if (left || right || up || down) {
+            ctx.fillStyle = pal.outline;
+            ctx.fillRect(px, py, 1, 1);
+          }
+        }
+      }
+    }
+  }
+
+  // =========================================================================
+  // 3. DYNAMIC NORMAL-MAPPED WOODEN CRATE (28x28) + LIVE 1PX BURNING / DARK GREY CHAR!
+  // =========================================================================
+  const WOOD_RAMP_RGB = [
+    [66, 36, 24],   // Deep wood shadow
+    [106, 60, 36],  // Dark timber
+    [152, 88, 48],  // Mid timber
+    [196, 122, 66], // Lit timber
+    [228, 162, 98], // Bright edge highlight
+  ];
+  // Darker, noticeably greyer ashy charcoal palette for burnt wood pixels!
+  const CHAR_RAMP_RGB = [
+    [16, 17, 20],   // Deep soot charcoal
+    [26, 28, 33],   // Dark charcoal grey
+    [40, 43, 50],   // Ashy burnt grey
+    [58, 62, 70],   // Lit ash highlight
+  ];
+  const CRATE_OUTLINE_RGB = [36, 20, 26];
+  const CRATE_NAIL_RGB = [78, 74, 88];
+
+  function buildCrateNormalMap() {
+    const s = 28;
+    const pixels = new Array(s * s);
+    for (let y = 0; y < s; y++) {
+      for (let x = 0; x < s; x++) {
+        const border = x === 0 || y === 0 || x === s - 1 || y === s - 1;
+        const isNail = (x === 2 || x === s - 3) && (y === 2 || y === s - 3);
+        const frame = x <= 4 || y <= 4 || x >= s - 5 || y >= s - 5;
+        const innerSeam =
+          ((x === 4 || x === s - 5) && y >= 4 && y <= s - 5) ||
+          ((y === 4 || y === s - 5) && x >= 4 && x <= s - 5);
+        const diag = Math.abs((x - 5) - (y - 5)) <= 1 && x >= 5 && x <= s - 6 && y >= 5 && y <= s - 6;
+
+        let nx = (x - 13.5) / 14.0 * 0.45;
+        let ny = (y - 13.5) / 14.0 * 0.45;
+        let ao = 1.0;
+
+        if (x === 1) nx = -0.82;
+        else if (x === s - 2) nx = 0.82;
+        if (y === 1) ny = -0.82;
+        else if (y === s - 2) ny = 0.82;
+
+        if (innerSeam) {
+          ao = 0.62;
+        } else if (!frame && !diag) {
+          // Recessed inner planks
+          ao = (y - 5) % 6 === 0 ? 0.56 : 0.78;
+          if (y === 5) ny = 0.55;
+          if (y === s - 6) ny = -0.55;
+          if (x === 5) nx = 0.55;
+          if (x === s - 6) nx = -0.55;
+        } else if (diag) {
+          ao = 0.96;
+        }
+
+        const nxy2 = nx * nx + ny * ny;
+        const nz = nxy2 < 0.94 ? Math.sqrt(1 - nxy2) : 0.25;
+        const inv = 1 / Math.hypot(nx, ny, nz);
+        pixels[y * s + x] = {
+          border,
+          isNail,
+          nx: nx * inv,
+          ny: ny * inv,
+          nz: nz * inv,
+          ao,
+        };
+      }
+    }
+    return pixels;
+  }
+
+  const crateNormals = buildCrateNormalMap();
+  const crateScratch = makeCanvas(28, 28);
+  const crateScratchImg = crateScratch.ctx.createImageData(28, 28);
+
+  function drawLitCrate(ctx, x, y, angle, crateBody, light, time = 0) {
+    const s = 28;
+    const data = crateScratchImg.data;
+    const { lx, ly, lz, intensity } = toLocalLight(light, angle);
+    const st = crateBody && crateBody.woodState ? crateBody.woodState : null;
+    const fuel = crateBody && crateBody.woodFuel ? crateBody.woodFuel : null;
+    const tick = Math.floor(time * 14);
+
+    for (let py = 0; py < s; py++) {
+      for (let px = 0; px < s; px++) {
+        const i = py * s + px;
+        const off = i << 2;
+        const p = crateNormals[i];
+        const burnState = st ? st[i] : 0;
+
+        // State 3 = crumbled / fallen-off chunk -> transparent hole!
+        if (burnState === 3) {
+          data[off + 3] = 0;
+          continue;
+        }
+
+        // Check if adjacent to a broken-off hole (gives crisp dark fractured pixel outline!)
+        let brokenEdge = false;
+        if (st) {
+          if (
+            (px > 0 && st[i - 1] === 3) ||
+            (px < s - 1 && st[i + 1] === 3) ||
+            (py > 0 && st[i - s] === 3) ||
+            (py < s - 1 && st[i + s] === 3)
+          ) {
+            brokenEdge = true;
+          }
+        }
+
+        let rgb;
+        if (burnState === 1) {
+          const f = fuel ? fuel[i] : 1.0;
+          const flick = (i * 19 + tick) & 3;
+          if (f > 2.8 && flick === 0) rgb = [255, 246, 190];
+          else if (f > 1.7) rgb = [255, 188, 44];
+          else if (f > 0.75) rgb = [240, 90, 26];
+          else rgb = [165, 32, 28];
+        } else if (p.border || brokenEdge) {
+          rgb = burnState === 2 ? [14, 15, 18] : CRATE_OUTLINE_RGB;
+        } else if (p.isNail && burnState === 0) {
+          rgb = CRATE_NAIL_RGB;
+        } else {
+          const ndotl = (p.nx * lx + p.ny * ly + p.nz * lz) * p.ao;
+          const litVal = Math.max(0, Math.min(1, (ndotl * 0.58 + 0.46) * Math.min(1.18, 0.28 + intensity * 0.85)));
+          rgb = pickDitheredRamp(burnState === 2 ? CHAR_RAMP_RGB : WOOD_RAMP_RGB, litVal, px, py);
+        }
+
+        data[off] = rgb[0];
+        data[off + 1] = rgb[1];
+        data[off + 2] = rgb[2];
+        data[off + 3] = 255;
+      }
+    }
+
+    crateScratch.ctx.putImageData(crateScratchImg, 0, 0);
+    ctx.save();
+    ctx.translate(Math.round(x), Math.round(y));
+    ctx.rotate(angle);
+    ctx.drawImage(crateScratch.c, -14, -14);
+    ctx.restore();
+  }
+
+  // Render an exact falling chunk sprite from a list of detached crate pixels [{x, y, state}]
+  function buildDetachedWoodChunk(coords) {
+    if (!coords || coords.length === 0) return null;
+    let minX = 28, maxX = -1, minY = 28, maxY = -1;
+    for (const pt of coords) {
+      if (pt.x < minX) minX = pt.x;
+      if (pt.x > maxX) maxX = pt.x;
+      if (pt.y < minY) minY = pt.y;
+      if (pt.y > maxY) maxY = pt.y;
+    }
+    const w = (maxX - minX + 1) + 2;
+    const h = (maxY - minY + 1) + 2;
+    const { c, ctx } = makeCanvas(w, h);
+    const mask = new Uint8Array(w * h);
+    let hasBurning = false;
+
+    for (const pt of coords) {
+      const lx = pt.x - minX + 1;
+      const ly = pt.y - minY + 1;
+      mask[ly * w + lx] = 1;
+      if (pt.state === 1) {
+        hasBurning = true;
+        ctx.fillStyle = "#ff9628";
+      } else if (pt.state === 2) {
+        ctx.fillStyle = ((pt.x + pt.y) & 1) === 0 ? "#2a2d34" : "#1d1f24";
+      } else {
+        ctx.fillStyle = ((pt.x + pt.y) & 1) === 0 ? "#a66236" : "#7c4828";
+      }
+      ctx.fillRect(lx, ly, 1, 1);
+    }
+
+    // Crisp 1px dark fracture outline around the broken chunk
+    ctx.fillStyle = "#121318";
+    for (let y = 0; y < h; y++) {
+      for (let x = 0; x < w; x++) {
+        const idx = y * w + x;
+        if (mask[idx]) continue;
+        if (
+          (x > 0 && mask[idx - 1]) ||
+          (x < w - 1 && mask[idx + 1]) ||
+          (y > 0 && mask[idx - w]) ||
+          (y < h - 1 && mask[idx + w])
+        ) {
+          ctx.fillRect(x, y, 1, 1);
+        }
+      }
+    }
+
+    const cx = (minX + maxX + 1) * 0.5;
+    const cy = (minY + maxY + 1) * 0.5;
+    return {
+      canvas: c,
+      ox: cx - 14,
+      oy: cy - 14,
+      r: Math.max(2.5, Math.min(w, h) * 0.42),
+      onFire: hasBurning,
+    };
+  }
+
+  // Split ALL remaining pixels of a burnt/broken crate into 6-7 real jagged wood/charcoal chunks!
+  function splitLiveCrateIntoChunks(crate) {
+    const s = crate.woodSize || 28;
+    const st = crate.woodState;
+    const seeds = [
+      { x: 6, y: 6 }, { x: 21, y: 6 },
+      { x: 14, y: 13 },
+      { x: 5, y: 18 }, { x: 22, y: 18 },
+      { x: 9, y: 24 }, { x: 20, y: 24 },
+    ];
+    const buckets = seeds.map(() => []);
+    for (let y = 0; y < s; y++) {
+      for (let x = 0; x < s; x++) {
+        const v = st ? st[y * s + x] : 0;
+        if (v === 3) continue; // Already crumbled away
+        const jx = Math.sin(y * 1.1 + x * 0.5) * 1.6;
+        const jy = Math.cos(x * 0.9 - y * 0.6) * 1.6;
+        let best = 0, bestD = Infinity;
+        for (let k = 0; k < seeds.length; k++) {
+          const dx = (x + jx) - seeds[k].x;
+          const dy = (y + jy) - seeds[k].y;
+          const d = dx * dx + dy * dy;
+          if (d < bestD) { bestD = d; best = k; }
+        }
+        buckets[best].push({ x, y, state: v });
+      }
+    }
+    const pieces = [];
+    for (const b of buckets) {
+      if (b.length >= 3) {
+        const pc = buildDetachedWoodChunk(b);
+        if (pc) pieces.push(pc);
+      }
+    }
+    return pieces;
+  }
+
+  // Static icon version of crate for dock
+  const crateSprite = (() => {
+    const { c, ctx } = makeCanvas(28, 28);
+    drawLitCrate(ctx, 14, 14, 0, null, { lx: -0.5, ly: -0.55, lz: 0.66, intensity: 1.0 }, 0);
+    return c;
+  })();
+
+  // =========================================================================
+  // 4. DYNAMIC NORMAL-MAPPED HEAVY IRON BLOCK (28x28)
+  // =========================================================================
+  const IRON_RAMP_RGB = [
+    [34, 39, 54],    // Deep shadowed iron
+    [60, 68, 90],    // Dark steel
+    [94, 106, 134],  // Mid brushed steel
+    [142, 156, 186], // Lit steel
+    [198, 210, 232], // Bright steel bevel
+  ];
+  const IRON_SPEC_RGB = [236, 244, 255];
+  const IRON_OUTLINE_RGB = [18, 18, 30];
+
+  function buildIronNormalMap() {
+    const s = 28;
+    const pixels = new Array(s * s);
+    for (let y = 0; y < s; y++) {
+      for (let x = 0; x < s; x++) {
+        const border = x === 0 || y === 0 || x === s - 1 || y === s - 1;
+        let nx = (x - 13.5) / 14.0 * 0.50;
+        let ny = (y - 13.5) / 14.0 * 0.50;
+        let ao = 1.0;
+        let gloss = 0.92;
+
+        // Sharp chamfered outer steel bevel
+        if (x === 1 || x === 2) nx = -0.84;
+        else if (x === s - 2 || x === s - 3) nx = 0.84;
+        if (y === 1 || y === 2) ny = -0.84;
+        else if (y === s - 2 || y === s - 3) ny = 0.84;
+
+        // Recessed center panel groove
+        const inGroove =
+          ((x === 5 || x === s - 6) && y >= 5 && y <= s - 6) ||
+          ((y === 5 || y === s - 6) && x >= 5 && x <= s - 6);
+        if (inGroove) {
+          ao = 0.54;
+          gloss = 0.25;
+        } else if (x > 5 && x < s - 6 && y > 5 && y < s - 6) {
+          ao = 0.88;
+        }
+
+        // Raised steel corner rivets
+        for (const [rx, ry] of [[3, 3], [s - 4, 3], [3, s - 4], [s - 4, s - 4]]) {
+          if (x === rx && y === ry) { nx = -0.4; ny = -0.4; ao = 1.18; gloss = 1.15; }
+          else if (x === rx + 1 && y === ry + 1) { ao = 0.45; gloss = 0.2; }
+        }
+
+        const nxy2 = nx * nx + ny * ny;
+        const nz = nxy2 < 0.94 ? Math.sqrt(1 - nxy2) : 0.25;
+        const inv = 1 / Math.hypot(nx, ny, nz);
+        pixels[y * s + x] = { border, nx: nx * inv, ny: ny * inv, nz: nz * inv, ao, gloss };
+      }
+    }
+    return pixels;
+  }
+
+  const ironNormals = buildIronNormalMap();
+  const ironScratch = makeCanvas(28, 28);
+  const ironScratchImg = ironScratch.ctx.createImageData(28, 28);
+
+  function drawLitIron(ctx, x, y, angle, light) {
+    const s = 28;
+    const data = ironScratchImg.data;
+    const { lx, ly, lz, hx, hy, hz, intensity } = toLocalLight(light, angle);
+
+    for (let py = 0; py < s; py++) {
+      for (let px = 0; px < s; px++) {
+        const i = py * s + px;
+        const off = i << 2;
+        const p = ironNormals[i];
+        let rgb;
+
+        if (p.border) {
+          rgb = IRON_OUTLINE_RGB;
+        } else {
+          const ndotl = (p.nx * lx + p.ny * ly + p.nz * lz) * p.ao;
+          const ndoth = p.nx * hx + p.ny * hy + p.nz * hz;
+          if (intensity > 0.34 && ndoth * p.gloss > 0.94) {
+            rgb = IRON_SPEC_RGB;
+          } else {
+            const litVal = Math.max(0, Math.min(1, (ndotl * 0.62 + 0.44) * Math.min(1.20, 0.26 + intensity * 0.88)));
+            rgb = pickDitheredRamp(IRON_RAMP_RGB, litVal, px, py);
+          }
+        }
+
+        data[off] = rgb[0];
+        data[off + 1] = rgb[1];
+        data[off + 2] = rgb[2];
+        data[off + 3] = 255;
+      }
+    }
+
+    ironScratch.ctx.putImageData(ironScratchImg, 0, 0);
+    ctx.save();
+    ctx.translate(Math.round(x), Math.round(y));
+    ctx.rotate(angle);
+    ctx.drawImage(ironScratch.c, -14, -14);
+    ctx.restore();
+  }
+
+  const ironSprite = (() => {
+    const { c, ctx } = makeCanvas(28, 28);
+    drawLitIron(ctx, 14, 14, 0, { lx: -0.5, ly: -0.55, lz: 0.66, intensity: 1.0 });
+    return c;
+  })();
+
+  // =========================================================================
+  // 5. DYNAMICALLY LIT COIL SPRING PAD (32x16)
+  // =========================================================================
+  const SPRING_RED_RAMP = [
+    [118, 20, 52],
+    [184, 34, 64],
+    [244, 76, 84],
+    [255, 190, 46],
+  ];
+  const springScratch = makeCanvas(32, 16);
+
+  function drawLitSpring(ctx, x, y, angle, compressed, light) {
+    const sctx = springScratch.ctx;
+    sctx.clearRect(0, 0, 32, 16);
+    const { lx, ly, intensity } = toLocalLight(light, angle);
+    const topY = compressed ? 5 : 1;
+
+    // Steel base plate (lit side tracks real light direction!)
+    sctx.fillStyle = "#181420";
+    sctx.fillRect(2, 12, 28, 4);
+    for (let px = 3; px < 29; px++) {
+      const u = (px - 15.5) / 13.0;
+      const lit = Math.max(0, Math.min(1, (u * lx * 0.6 - ly * 0.4 + 0.5) * Math.min(1.15, 0.3 + intensity * 0.8)));
+      const col = pickDitheredRamp(IRON_RAMP_RGB, lit, px, 13);
+      sctx.fillStyle = `rgb(${col[0]},${col[1]},${col[2]})`;
+      sctx.fillRect(px, 13, 1, 2);
+    }
+
+    // Coil spring
+    sctx.fillStyle = "#221a28";
+    sctx.fillRect(8, topY + 4, 16, 12 - (topY + 4));
+    for (let py = topY + 5; py < 12; py += 2) {
+      for (let px = 9; px < 23; px++) {
+        const u = (px - 15.5) / 7.0;
+        const lit = Math.max(0, Math.min(1, (u * lx * 0.55 + 0.55) * Math.min(1.15, 0.3 + intensity * 0.8)));
+        const col = pickDitheredRamp(IRON_RAMP_RGB, lit, px, py);
+        sctx.fillStyle = `rgb(${col[0]},${col[1]},${col[2]})`;
+        sctx.fillRect(px, py, 1, 1);
+      }
+    }
+
+    // Red dithered bumper cap (dynamically shaded!)
+    sctx.fillStyle = "#2c0e22";
+    sctx.fillRect(1, topY, 30, 6);
+    for (let py = topY + 1; py < topY + 5; py++) {
+      const ny = py === topY + 1 ? -0.75 : py === topY + 4 ? 0.75 : 0;
+      for (let px = 2; px < 30; px++) {
+        const nx = ((px - 15.5) / 14.0) * 0.75;
+        const lit = Math.max(0, Math.min(1, (nx * lx + ny * ly + 0.55) * Math.min(1.15, 0.3 + intensity * 0.8)));
+        const col = pickDitheredRamp(SPRING_RED_RAMP, lit, px, py);
+        sctx.fillStyle = `rgb(${col[0]},${col[1]},${col[2]})`;
+        sctx.fillRect(px, py, 1, 1);
+      }
+    }
+
+    ctx.save();
+    ctx.translate(Math.round(x), Math.round(y));
+    ctx.rotate(angle);
+    ctx.drawImage(springScratch.c, -16, -8);
+    ctx.restore();
+  }
+
+  const springIdle = (() => {
+    const { c, ctx } = makeCanvas(32, 16);
+    drawLitSpring(ctx, 16, 8, 0, false, { lx: -0.5, ly: -0.6, lz: 0.6, intensity: 1.0 });
+    return c;
+  })();
+
+  // =========================================================================
+  // 6. OVERHEAD HANGING WORKSHOP LAMP (34x18, ON & OFF)
+  // =========================================================================
+  const LAMP_PAL_ON = {
+    ".": null, "0": "#140e18", "1": "#2e2838", "2": "#4d465c", "3": "#7c7692",
+    "4": "#a89878", "5": "#ffbe38", "6": "#ffea98", "7": "#fffcf0",
+  };
+  const LAMP_PAL_OFF = {
+    ".": null, "0": "#140e18", "1": "#262030", "2": "#3d374a", "3": "#5b556e",
+    "4": "#685c50", "5": "#3a3846", "6": "#525060", "7": "#6c6a7a",
+  };
+  const LAMP_ROWS = [
+    "...............0000...............",
+    "...............0230...............",
+    "................00................",
+    "...............0230...............",
+    "................00................",
+    "..............004400..............",
+    ".............04444440.............",
+    "...........000223322000...........",
+    ".........0022233332211100.........",
+    ".......00223333222211111100.......",
+    ".....002233322222111111111100.....",
+    "....02233222211111111111111110....",
+    "...0000000000000000000000000000...",
+    "....05555666677777766665555550....",
+    "........0556677777766550..........",
+    "..........056677776650............",
+    "............05566550..............",
+    "..............0000................",
+  ];
+  const lampOnSprite = renderMap(LAMP_ROWS, LAMP_PAL_ON);
+  const lampOffSprite = renderMap(LAMP_ROWS, LAMP_PAL_OFF);
+
+  // Small stylized flame icon for dock buttons
+  const fireIcon = (() => {
+    const { c, ctx } = makeCanvas(24, 24);
+    const circles = [
+      [12, 16, 6.5, "#2a0c18"], [12, 11, 4.8, "#2a0c18"], [10, 14, 4.5, "#2a0c18"], [14, 14, 4.5, "#2a0c18"], [12, 7, 3.0, "#2a0c18"],
+      [12, 16, 5.4, "#c42430"], [12, 11, 3.8, "#c42430"], [10, 14, 3.6, "#c42430"], [14, 14, 3.6, "#c42430"], [12, 7, 2.0, "#c42430"],
+      [12, 16, 4.2, "#f4661c"], [12, 12, 2.8, "#f4661c"], [11, 15, 2.6, "#f4661c"], [13, 15, 2.6, "#f4661c"],
+      [12, 17, 2.8, "#ffc62e"], [12, 14, 1.8, "#ffc62e"],
+      [12, 18, 1.5, "#fff8ce"],
+    ];
+    for (const [cx, cy, r, col] of circles) {
+      ctx.fillStyle = col;
+      for (let y = 0; y < 24; y++) {
+        for (let x = 0; x < 24; x++) {
+          if ((x - cx) * (x - cx) + (y - cy) * (y - cy) <= r * r) ctx.fillRect(x, y, 1, 1);
+        }
+      }
+    }
+    return c;
+  })();
+
+  // =========================================================================
+  // 7. DOCK TOOL ICONS (24x24)
+  // =========================================================================
+  function renderDockIcons() {
+    document.querySelectorAll("canvas.tool-icon").forEach((el) => {
+      const icon = el.dataset.icon;
+      const ctx = el.getContext("2d");
+      ctx.imageSmoothingEnabled = false;
+      ctx.clearRect(0, 0, 24, 24);
+
+      if (icon === "grab") {
+        const hand = [
+          "........000.............",
+          ".......05550............",
+          ".......05550............",
+          ".......0555000..........",
+          ".......0555055000.......",
+          "....00.05550550550......",
+          "...05500555055055000....",
+          "...055505555555550550...",
+          "....05555555555555550...",
+          "....06555555555555560...",
+          ".....0655555555555660...",
+          ".....066555555555660....",
+          "......0666555556660.....",
+          ".......06666666660......",
+          "........000000000.......",
+        ];
+        const pal = { "0": "#1a0f16", "5": "#fff4e6", "6": "#c8b8b0" };
+        for (let y = 0; y < hand.length; y++) {
+          for (let x = 0; x < hand[y].length; x++) {
+            if (pal[hand[y][x]]) { ctx.fillStyle = pal[hand[y][x]]; ctx.fillRect(x, y + 4, 1, 1); }
+          }
+        }
+      } else if (icon === "ball") {
+        drawDitheredBall(ctx, 12, 12, 8.2, 1, 1, 0, "red", { lx: -0.45, ly: -0.55, lz: 0.70, intensity: 1.0 });
+      } else if (icon === "pot") {
+        ctx.drawImage(potSprites[0], 0, 0, 32, 32, 0, 0, 24, 24);
+      } else if (icon === "firepot") {
+        ctx.drawImage(fireIcon, 0, 0, 24, 24, 4, -2, 16, 16);
+        ctx.drawImage(potSprites[0], 0, 0, 32, 32, 2, 7, 20, 18);
+      } else if (icon === "fireball") {
+        ctx.drawImage(fireIcon, 0, 0);
+      } else if (icon === "crate") {
+        ctx.drawImage(crateSprite, 0, 0, 28, 28, 2, 2, 20, 20);
+      } else if (icon === "iron") {
+        ctx.drawImage(ironSprite, 0, 0, 28, 28, 2, 2, 20, 20);
+      } else if (icon === "spring") {
+        ctx.drawImage(springIdle, 0, 0, 32, 16, 0, 6, 24, 12);
+      } else if (icon === "ramp") {
+        ctx.save();
+        ctx.translate(12, 12);
+        ctx.rotate(-0.45);
+        ctx.fillStyle = "#24141a"; ctx.fillRect(-10, -4, 20, 8);
+        ctx.fillStyle = "#d48c4e"; ctx.fillRect(-9, -3, 18, 2);
+        ctx.fillStyle = "#a66236"; ctx.fillRect(-9, -1, 18, 2);
+        ctx.fillStyle = "#6a3c24"; ctx.fillRect(-9, 1, 18, 2);
+        ctx.restore();
+      } else if (icon === "erase") {
+        for (let i = 0; i < 12; i++) {
+          ctx.fillStyle = "#2c0e22"; ctx.fillRect(5 + i, 5 + i, 4, 4); ctx.fillRect(16 - i, 5 + i, 4, 4);
+        }
+        for (let i = 0; i < 12; i++) {
+          ctx.fillStyle = "#ff5a66"; ctx.fillRect(6 + i, 6 + i, 2, 2); ctx.fillRect(17 - i, 6 + i, 2, 2);
+        }
+      }
+    });
+  }
+
+  return {
+    potSprites,
+    potShardPieces,
+    drawLitPot,
+    drawLitCrate,
+    buildDetachedWoodChunk,
+    splitLiveCrateIntoChunks,
+    drawLitIron,
+    drawLitSpring,
+    drawDitheredBall,
+    lampOnSprite,
+    lampOffSprite,
+    crateSprite,
+    ironSprite,
+    springIdle,
+    BALL_PALETTES,
+    renderDockIcons,
+  };
+})();

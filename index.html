@@ -1,0 +1,144 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Pixel Toybox Sandbox</title>
+  <link rel="stylesheet" href="style.css" />
+</head>
+<body>
+  <div id="app">
+    <aside id="sidebar">
+      <div class="sidebar-header">
+        <div class="brand">
+          <span class="brand-dot"></span>
+          <h1>PIXEL TOYBOX</h1>
+        </div>
+        <div class="stat-pill" title="Chiseled pots smashed">
+          <span class="stat-label">SMASHED</span>
+          <span id="smash-count" class="stat-val">0</span>
+        </div>
+      </div>
+
+      <div id="sidebar-scroll">
+        <!-- SECTION: OBJECTS -->
+        <div class="sidebar-section">
+          <div class="section-title">OBJECTS</div>
+          <div class="tool-grid">
+            <button class="tool-btn" data-tool="ball" title="Hold &amp; release to place bouncy ball (2)">
+              <canvas class="tool-icon" width="24" height="24" data-icon="ball"></canvas>
+              <span>Ball</span>
+              <kbd>2</kbd>
+            </button>
+            <button id="btn-pot-swap" class="tool-btn swap-btn" data-tool="pot" title="Hold &amp; release to place Pot. Right-click this button to swap Pot / Fire Pot! (3 / 4)">
+              <canvas id="pot-corner-icon" class="tool-icon swap-corner-icon" width="24" height="24" data-icon="firepot"></canvas>
+              <canvas id="pot-main-icon" class="tool-icon" width="24" height="24" data-icon="pot"></canvas>
+              <span id="pot-swap-label">Pot</span>
+              <kbd>3</kbd>
+            </button>
+          </div>
+          <div class="swatch-group" id="ball-swatches" title="Bouncy ball color">
+            <span class="swatch-label">BALL</span>
+            <button class="swatch active" data-color="red" style="--c:#f44c54" title="Coral Red"></button>
+            <button class="swatch" data-color="cyan" style="--c:#38c8e8" title="Electric Cyan"></button>
+            <button class="swatch" data-color="lime" style="--c:#6ee058" title="Slime Lime"></button>
+            <button class="swatch" data-color="purple" style="--c:#b864f4" title="Royal Purple"></button>
+            <button class="swatch" data-color="random" style="--c:conic-gradient(#f44c54,#ffbe2e,#6ee058,#38c8e8,#b864f4,#f44c54)" title="Random Color"></button>
+          </div>
+        </div>
+
+        <!-- SECTION: BLOCKS -->
+        <div class="sidebar-section">
+          <div class="section-title">BLOCKS</div>
+          <div class="tool-grid">
+            <button class="tool-btn" data-tool="crate" title="Hold &amp; release to place sturdy flammable wooden crate (6)">
+              <canvas class="tool-icon" width="24" height="24" data-icon="crate"></canvas>
+              <span>Crate</span>
+              <kbd>6</kbd>
+            </button>
+            <button class="tool-btn" data-tool="iron" title="Hold &amp; release to place heavy iron block (7)">
+              <canvas class="tool-icon" width="24" height="24" data-icon="iron"></canvas>
+              <span>Iron</span>
+              <kbd>7</kbd>
+            </button>
+          </div>
+        </div>
+
+        <!-- SECTION: STRUCTURES -->
+        <div class="sidebar-section">
+          <div class="section-title">STRUCTURES</div>
+          <div class="tool-grid">
+            <button class="tool-btn" data-tool="ramp" title="Click, drag &amp; release to build a static wooden ramp (9)">
+              <canvas class="tool-icon" width="24" height="24" data-icon="ramp"></canvas>
+              <span>Ramp</span>
+              <kbd>9</kbd>
+            </button>
+          </div>
+        </div>
+
+        <!-- SECTION: MISCELLANEOUS -->
+        <div class="sidebar-section">
+          <div class="section-title">MISC</div>
+          <div class="tool-grid">
+            <button class="tool-btn" data-tool="spring" title="Hold &amp; release to place bouncy coil spring pad (8)">
+              <canvas class="tool-icon" width="24" height="24" data-icon="spring"></canvas>
+              <span>Spring</span>
+              <kbd>8</kbd>
+            </button>
+            <button class="tool-btn" data-tool="fireball" title="Fire aura around cursor — whip fast &amp; slow down to launch firebolts! (5)">
+              <canvas class="tool-icon" width="24" height="24" data-icon="fireball"></canvas>
+              <span>Fireball</span>
+              <kbd>5</kbd>
+            </button>
+          </div>
+        </div>
+
+        <!-- SECTION: SAVES (5 Slots) -->
+        <div class="sidebar-section">
+          <div class="section-title">SAVES (5)</div>
+          <div id="save-slots" class="save-list"></div>
+        </div>
+
+        <!-- SECTION: SETTINGS -->
+        <div class="sidebar-section">
+          <div class="section-title">SETTINGS</div>
+          <div class="setting-grid">
+            <button id="btn-lamp" class="px-btn active" title="Toggle overhead ceiling lamp (L)">LAMP: ON</button>
+            <button id="btn-gravity" class="px-btn" title="Cycle gravity (G)">GRAV: 1x</button>
+            <button id="btn-slowmo" class="px-btn" title="Toggle slow motion (Space)">SLOW-MO</button>
+            <button id="btn-pause" class="px-btn" title="Pause simulation (P)">PAUSE</button>
+            <button id="btn-mute" class="px-btn" title="Toggle CC0 sound effects (M)">SFX: ON</button>
+            <button id="btn-clear" class="px-btn danger" title="Clear all objects from room">CLEAR</button>
+          </div>
+        </div>
+      </div>
+
+      <!-- PINNED FOOTER (NEVER SCROLLS): GRAB & ERASE -->
+      <div id="sidebar-pinned">
+        <button class="tool-btn active" data-tool="grab" title="Grab, drag &amp; fling objects (1)">
+          <canvas class="tool-icon" width="24" height="24" data-icon="grab"></canvas>
+          <span>Grab</span>
+          <kbd>1</kbd>
+        </button>
+        <button class="tool-btn danger" data-tool="erase" title="Click or drag to delete objects (0)">
+          <canvas class="tool-icon" width="24" height="24" data-icon="erase"></canvas>
+          <span>Erase</span>
+          <kbd>0</kbd>
+        </button>
+      </div>
+    </aside>
+
+    <main id="stage-wrap">
+      <canvas id="game"></canvas>
+      <div id="hint-banner">
+        HOLD &amp; RELEASE to place · Right-click Pot to swap Fire Pot · <kbd>5</kbd> Fireball: whip &amp; slow down · <kbd>L</kbd> lamp · <kbd>F</kbd> pin
+      </div>
+    </main>
+  </div>
+
+  <script src="sfx.js"></script>
+  <script src="sprites.js"></script>
+  <script src="physics.js"></script>
+  <script src="game.js"></script>
+</body>
+</html>
