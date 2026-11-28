@@ -29,9 +29,9 @@
   let activeTool = "grab";
   let potVariant = "pot";
   const PLACEABLE_TOOLS = new Set(["ball", "pot", "firepot", "crate", "iron", "spring"]);
-  let placePreview = null;
   let ballColor = "red";
   const BALL_COLORS = ["red", "cyan", "lime", "purple"];
+  let nextBallColor = "red";
   let lampOn = true;
   let slowMo = false;
   let paused = false;
@@ -1705,7 +1705,6 @@
   function loadPreset(name) {
     dragState = null;
     rampDraft = null;
-    placePreview = null;
     fireBolts.length = 0;
     whip.armed = false;
     whip.peakSpeed = 0;
@@ -1933,8 +1932,11 @@
   }
 
   function renderPlacePreview(lights) {
-    if (!placePreview) return;
-    const { tool, x, y, color } = placePreview;
+    if (!pointer.inside || dragState || rampDraft || !PLACEABLE_TOOLS.has(activeTool)) return;
+    const tool = activeTool;
+    const x = pointer.x;
+    const y = pointer.y;
+    const color = ballColor === "random" ? nextBallColor : ballColor;
     const light = computeLightAt(x, y, lights);
     const previewLight = {
       lx: light.lx,
@@ -1944,7 +1946,7 @@
     };
 
     ctx.save();
-    ctx.globalAlpha = 0.62;
+    ctx.globalAlpha = 0.56;
     if (tool === "ball") {
       Sprites.drawDitheredBall(ctx, x, y, 11, 1, 1, 0, color || "red", previewLight);
     } else if (tool === "pot" || tool === "firepot") {
@@ -1957,23 +1959,19 @@
       Sprites.drawLitSpring(ctx, x, y, 0, false, previewLight);
     }
 
-    // Crisp corner bracket reticle around preview bounds
+    // Crisp corner bracket reticle around hover preview bounds
     const hw = tool === "ball" ? 13 : tool === "spring" ? 18 : 16;
     const hh = tool === "ball" ? 13 : tool === "spring" ? 10 : 16;
     const ix = Math.round(x);
     const iy = Math.round(y);
-    ctx.globalAlpha = 0.9;
+    ctx.globalAlpha = 0.85;
     ctx.fillStyle = "#ffe8c8";
-    // Top-left
     ctx.fillRect(ix - hw, iy - hh, 4, 1);
     ctx.fillRect(ix - hw, iy - hh, 1, 4);
-    // Top-right
     ctx.fillRect(ix + hw - 3, iy - hh, 4, 1);
     ctx.fillRect(ix + hw, iy - hh, 1, 4);
-    // Bottom-left
     ctx.fillRect(ix - hw, iy + hh, 4, 1);
     ctx.fillRect(ix - hw, iy + hh - 3, 1, 4);
-    // Bottom-right
     ctx.fillRect(ix + hw - 3, iy + hh, 4, 1);
     ctx.fillRect(ix + hw, iy + hh - 3, 1, 4);
     ctx.restore();
@@ -2077,7 +2075,7 @@
       }
     }
     activeTool = tool;
-    placePreview = null;
+    if (tool === "ball") nextBallColor = pickBallColor();
     document.querySelectorAll(".tool-btn").forEach((btn) => {
       btn.classList.toggle("active", btn.dataset.tool === tool);
     });
@@ -2119,10 +2117,6 @@
     pointer.button = e.button;
 
     if (e.button === 2 || activeTool === "erase") {
-      if (placePreview && e.button === 2) {
-        placePreview = null;
-        return;
-      }
       eraseWaterNear(x, y, 16);
       const hit = world.findBodyAt(x, y);
       if (hit) world.removeBody(hit);
@@ -2182,14 +2176,14 @@
       return;
     }
 
-    // Hold click -> show live preview; only place on release!
+    // Click -> spawn right at the hovered preview spot & immediately grab/drag/fling!
     if (PLACEABLE_TOOLS.has(activeTool)) {
-      placePreview = {
-        tool: activeTool,
-        x,
-        y,
-        color: activeTool === "ball" ? pickBallColor() : null,
-      };
+      const extra = activeTool === "ball" ? { color: ballColor === "random" ? nextBallColor : ballColor } : {};
+      const created = spawnObject(activeTool, x, y, extra);
+      if (activeTool === "ball") nextBallColor = pickBallColor();
+      if (created) {
+        startGrab(created, x, y);
+      }
     }
   });
 
@@ -2206,10 +2200,6 @@
       return;
     }
 
-    if (placePreview) {
-      placePreview.x = x;
-      placePreview.y = y;
-    }
     if (dragState) {
       dragState.tx = x;
       dragState.ty = y;
@@ -2222,11 +2212,6 @@
 
   function endPointer() {
     pointer.down = false;
-    if (placePreview) {
-      const { tool, x, y, color } = placePreview;
-      placePreview = null;
-      spawnObject(tool, x, y, color ? { color } : {});
-    }
     if (dragState) {
       dragState = null;
       canvas.classList.remove("dragging");
@@ -2345,7 +2330,6 @@
   function clearWorldState() {
     dragState = null;
     rampDraft = null;
-    placePreview = null;
     fireBolts.length = 0;
     waterCount = 0;
     steamPuffs.length = 0;
