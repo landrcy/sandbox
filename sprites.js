@@ -571,6 +571,7 @@ window.Sprites = (() => {
     const { lx, ly, lz, intensity } = toLocalLight(light, angle);
     const st = crateBody && crateBody.woodState ? crateBody.woodState : null;
     const fuel = crateBody && crateBody.woodFuel ? crateBody.woodFuel : null;
+    const wet = crateBody && crateBody.woodWet ? crateBody.woodWet : null;
     const tick = Math.floor(time * 14);
 
     for (let py = 0; py < s; py++) {
@@ -617,9 +618,16 @@ window.Sprites = (() => {
           rgb = pickDitheredRamp(burnState === 2 ? CHAR_RAMP_RGB : WOOD_RAMP_RGB, litVal, px, py);
         }
 
-        data[off] = rgb[0];
-        data[off + 1] = rgb[1];
-        data[off + 2] = rgb[2];
+        let r = rgb[0], g = rgb[1], b = rgb[2];
+        // Subtle darkened cool sheen on wet wood so soaked fireproof areas are visible!
+        if (wet && wet[i] > 0.25 && burnState !== 1) {
+          r = Math.round(r * 0.72);
+          g = Math.round(g * 0.78);
+          b = Math.min(255, Math.round(b * 0.94) + 12);
+        }
+        data[off] = r;
+        data[off + 1] = g;
+        data[off + 2] = b;
         data[off + 3] = 255;
       }
     }

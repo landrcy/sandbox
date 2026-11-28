@@ -44,6 +44,8 @@ window.Physics = (() => {
     body.woodState = state;
     body.woodFuel = fuel;
     body.woodFlamm = flamm;
+    body.woodWet = new Float32Array(s * s);
+    body.wetCount = 0;
     body.burningCount = 0;
     body.charredCount = 0;
     body.missingCount = 0;
@@ -368,6 +370,8 @@ window.Physics = (() => {
       onSmash: null,
       onHeatEmit: null,
       onFireExplosion: null, // Callback (x, y) when a Fire Pot explodes!
+      isWaterAt: null,       // Callback (x, y) -> boolean (water blocks fire!)
+      onSteam: null,         // Callback (x, y) -> emit steam puff!
     };
 
     function addBody(opts) {
@@ -381,9 +385,13 @@ window.Physics = (() => {
       world.bodies = world.bodies.filter((x) => x !== b && !x.dead);
     }
 
-    // Ignite ONE exact pixel on a wooden crate from a world coordinate
+    // Ignite ONE exact pixel on a wooden crate from a world coordinate (blocked by water & wet wood!)
     function igniteCrateAtWorld(crate, wx, wy) {
       if (!crate || crate.type !== "crate" || !crate.woodState || crate.dead) return false;
+      if (world.isWaterAt && world.isWaterAt(wx, wy)) {
+        if (world.onSteam && Math.random() < 0.22) world.onSteam(wx, wy);
+        return false;
+      }
       const dx = wx - crate.x;
       const dy = wy - crate.y;
       const c = Math.cos(-crate.angle);
@@ -393,6 +401,12 @@ window.Physics = (() => {
       const cx = Math.max(0, Math.min(crate.woodSize - 1, lx));
       const cy = Math.max(0, Math.min(crate.woodSize - 1, ly));
       const idx = cy * crate.woodSize + cx;
+      if (crate.woodWet && crate.woodWet[idx] > 0.08) {
+        // Wet wood blocks fire! Heat slowly steams it dry if out of water
+        crate.woodWet[idx] = Math.max(0, crate.woodWet[idx] - 0.16);
+        if (world.onSteam && Math.random() < 0.22) world.onSteam(wx, wy);
+        return false;
+      }
       if (crate.woodState[idx] === 0) {
         const wasLit = crate.burningCount > 0;
         crate.woodState[idx] = 1;
@@ -562,6 +576,20 @@ window.Physics = (() => {
         const s = crate.woodSize;
         const totalPx = s * s;
 
+        // 0. Slowly dry wet wood pixels over time when out of water
+        if (crate.wetCount > 0 && crate.woodWet) {
+          const wet = crate.woodWet;
+          let wc = 0;
+          for (let i = 0; i < totalPx; i++) {
+            if (wet[i] > 0) {
+              const nv = wet[i] - dt;
+              if (nv > 0) { wet[i] = nv; wc++; }
+              else wet[i] = 0;
+            }
+          }
+          crate.wetCount = wc;
+        }
+
         // 1. Automatic crumbling: charred edges break off and fall away on their own!
         if (crate.charredCount >= 10) {
           const burntFrac = (crate.charredCount + crate.missingCount) / totalPx;
@@ -610,6 +638,7 @@ window.Physics = (() => {
           const st = crate.woodState;
           const fuel = crate.woodFuel;
           const flamm = crate.woodFlamm;
+          const wet = crate.woodWet;
           const cosA = Math.cos(crate.angle);
           const sinA = Math.sin(crate.angle);
           const upLx = -sinA;
@@ -630,6 +659,19 @@ window.Physics = (() => {
               if (v === 3) { missCnt++; continue; }
               if (v !== 1) continue;
 
+              const dxL = lx - half + 0.5;
+              const dyL = ly - half + 0.5;
+              const wx = crate.x + dxL * cosA - dyL * sinA;
+              const wy = crate.y + dxL * sinA + dyL * cosA;
+
+              // Water or wetness immediately puts out burning pixel!
+              if ((wet && wet[idx] > 0.05) || (world.isWaterAt && world.isWaterAt(wx, wy))) {
+                st[idx] = 2;
+                charCnt++;
+                if (world.onSteam && Math.random() < 0.25) world.onSteam(wx, wy);
+                continue;
+              }
+
               fuel[idx] -= tickStep;
               if (fuel[idx] <= 0) {
                 st[idx] = 2;
@@ -638,10 +680,6 @@ window.Physics = (() => {
               }
 
               burnCnt++;
-              const dxL = lx - half + 0.5;
-              const dyL = ly - half + 0.5;
-              const wx = crate.x + dxL * cosA - dyL * sinA;
-              const wy = crate.y + dxL * sinA + dyL * cosA;
               sumWx += wx;
               sumWy += wy;
 
@@ -662,7 +700,7 @@ window.Physics = (() => {
                 });
               }
 
-              // Organic random fire spread (8-directional + grain flammability + random ember leaps!)
+              // Organic random fire spread (blocked by wet wood pixels!)
               const dirs = [
                 [1, 0, 1.0], [-1, 0, 1.0], [0, 1, 1.0], [0, -1, 1.0],
                 [1, 1, 0.45], [-1, 1, 0.45], [1, -1, 0.45], [-1, -1, 0.45],
@@ -673,20 +711,23 @@ window.Physics = (() => {
                 if (nx < 0 || nx >= s || ny < 0 || ny >= s) continue;
                 const nIdx = ny * s + nx;
                 if (st[nIdx] !== 0) continue;
+                if (wet && wet[nIdx] > 0.05) continue;
                 const upAlign = ox * upLx + oy * upLy;
-                // Modulated strongly by random per-pixel wood grain flammability + jitter!
                 const baseP = (0.011 + Math.max(0, upAlign) * 0.014) * diagW * flamm[nIdx];
                 if (Math.random() < baseP * (0.4 + Math.random() * 1.3)) {
                   toIgnite.push(nIdx);
                 }
               }
 
-              // Rare jagged 2-pixel spark hop along wood cracks for wilder irregular fire shapes!
+              // Rare jagged 2-pixel spark hop along dry wood cracks
               if (Math.random() < 0.004) {
                 const hx = lx + (Math.floor(Math.random() * 5) - 2);
                 const hy = ly + (Math.floor(Math.random() * 5) - 2);
-                if (hx >= 0 && hx < s && hy >= 0 && hy < s && st[hy * s + hx] === 0) {
-                  toIgnite.push(hy * s + hx);
+                if (hx >= 0 && hx < s && hy >= 0 && hy < s) {
+                  const hIdx = hy * s + hx;
+                  if (st[hIdx] === 0 && !(wet && wet[hIdx] > 0.05)) {
+                    toIgnite.push(hIdx);
+                  }
                 }
               }
 
@@ -1357,31 +1398,36 @@ window.Physics = (() => {
             resolveShardWorldCollision(p);
           }
 
-          // Broken Fire Pot pieces are ON FIRE! Emit flames, rare sparks, & ignite touched wooden crates!
+          // Broken Fire Pot pieces are ON FIRE! Water immediately extinguishes them!
           if (p.onFire && p.life > 0.35) {
-            const fade = Math.min(1, p.life / 1.4);
-            if (world.onHeatEmit && Math.random() < dt * 28) {
-              world.onHeatEmit(p.x, p.y - 1, 210 * fade + 40, p.vx * 0.25, -24 + p.vy * 0.15);
-            }
-            if (Math.random() < dt * 4.5 * fade) {
-              world.particles.push({
-                kind: "fire_spark",
-                x: p.x + (Math.random() - 0.5) * 3,
-                y: p.y - 1,
-                vx: p.vx * 0.3 + (Math.random() - 0.5) * 20,
-                vy: -30 - Math.random() * 35,
-                life: 0.18 + Math.random() * 0.2,
-                maxLife: 0.38,
-                size: 1,
-              });
-            }
-            // Flaming shard landing on a wooden crate ignites 1 pixel!
-            for (const b of world.bodies) {
-              if (b.type === "crate" && !b.dead) {
-                const dx = p.x - b.x;
-                const dy = p.y - b.y;
-                if (dx * dx + dy * dy < 16 * 16) {
-                  igniteCrateAtWorld(b, p.x, p.y);
+            if (world.isWaterAt && world.isWaterAt(p.x, p.y)) {
+              p.onFire = false;
+              if (world.onSteam) world.onSteam(p.x, p.y);
+            } else {
+              const fade = Math.min(1, p.life / 1.4);
+              if (world.onHeatEmit && Math.random() < dt * 28) {
+                world.onHeatEmit(p.x, p.y - 1, 210 * fade + 40, p.vx * 0.25, -24 + p.vy * 0.15);
+              }
+              if (Math.random() < dt * 4.5 * fade) {
+                world.particles.push({
+                  kind: "fire_spark",
+                  x: p.x + (Math.random() - 0.5) * 3,
+                  y: p.y - 1,
+                  vx: p.vx * 0.3 + (Math.random() - 0.5) * 20,
+                  vy: -30 - Math.random() * 35,
+                  life: 0.18 + Math.random() * 0.2,
+                  maxLife: 0.38,
+                  size: 1,
+                });
+              }
+              // Flaming shard landing on a wooden crate ignites 1 pixel (unless wet!)
+              for (const b of world.bodies) {
+                if (b.type === "crate" && !b.dead) {
+                  const dx = p.x - b.x;
+                  const dy = p.y - b.y;
+                  if (dx * dx + dy * dy < 16 * 16) {
+                    igniteCrateAtWorld(b, p.x, p.y);
+                  }
                 }
               }
             }
@@ -1392,6 +1438,11 @@ window.Physics = (() => {
           p.vx += Math.sin(p.life * 22 + p.x) * 18 * dt;
           p.x += p.vx * dt;
           p.y += p.vy * dt;
+          if (world.isWaterAt && world.isWaterAt(p.x, p.y)) {
+            p.life = 0;
+            if (world.onSteam && Math.random() < 0.35) world.onSteam(p.x, p.y);
+            continue;
+          }
           for (const b of world.bodies) {
             if (b.type === "crate" && !b.dead) {
               const dx = p.x - b.x;
