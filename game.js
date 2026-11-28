@@ -97,48 +97,34 @@
   let lampGlowBuf = null;
 
   // =========================================================================
-  // ZERO-LAG COHESIVE PIXEL-ART WATER ENGINE
-  //  - O(N) Spatial-Hashed Clavet Double-Density Relaxation (460 particles, ~0.25 ms!)
-  //  - Half-res continuous scalar density field + horizontal surface smoothing
-  //    + 1px meniscus crest interpolation (ZERO weird blobby circles!)
-  //  - Two-way rigid body splashes, buoyancy (wood/balls float, iron sinks),
+  // UNLIMITED ONE-BODY EULERIAN PIXEL-ART WATER ENGINE (ZERO LAG, NO CAP!)
+  //  - Continuous pressurized liquid mass grid (2x2 px cells) -> ONE unified body!
+  //  - Constant O(1) cost even if you flood 100% of the entire room!
+  //  - Unbroken continuous waterfalls (zero falling dash glitches!)
+  //  - Left-click: crisp stream · Right-click: HUGE flood pour!
+  //  - Real solid displacement splashes, buoyancy (crates/balls float, iron sinks),
   //    watertight ramps, & fire extinguishing with rising pixel steam!
   // =========================================================================
-  const MAX_WATER = 460;
-  const W_CELL = 8;
-  const W_H = 8.4; // Fluid interaction radius
-  const W_H2 = W_H * W_H;
-  const W_INV_H = 1 / W_H;
-  const wxArr = new Float32Array(MAX_WATER);
-  const wyArr = new Float32Array(MAX_WATER);
-  const wvxArr = new Float32Array(MAX_WATER);
-  const wvyArr = new Float32Array(MAX_WATER);
-  const wpxArr = new Float32Array(MAX_WATER);
-  const wpyArr = new Float32Array(MAX_WATER);
-  const wNext = new Int16Array(MAX_WATER);
-  const wNeighIdx = new Int16Array(96);
-  const wNeighQ = new Float32Array(96);
-  const wNeighDx = new Float32Array(96);
-  const wNeighDy = new Float32Array(96);
-  let waterCount = 0;
-  let waterPourAccum = 0;
-  const steamPuffs = [];
-
-  let wGridW = 0;
-  let wGridH = 0;
-  let wCellHead = null;
-
-  // Cohesive fluid scalar field (W/2 x H/2) + dedicated crisp offscreen canvas
+  const W_MAX_MASS = 1.0;
+  const W_COMPRESS = 0.02;
+  const W_MIN_MASS = 0.004;
+  const W_MIN_FLOW = 0.002;
+  const W_MAX_SPEED = 1.0;
   let waterCanvas = null;
   let waterCtx = null;
   let waterImgData = null;
   let wfW = 0;
   let wfH = 0;
-  let waterField = null;
-  let waterSmooth = null;
-  let waterVelField = null;
+  let waterMass = null;
+  let waterNext = null;
+  let waterFall = null;
+  let solidMask = null;
+  let hasWater = false;
   let waterDirty = false;
+  let waterTickAccum = 0;
+  let wScanFlip = 0;
   let wLastX0 = 0, wLastY0 = 0, wLastX1 = 0, wLastY1 = 0;
+  const steamPuffs = [];
 
   const BAYER_4X4 = [
      0,  8,  2, 10,
@@ -189,20 +175,18 @@
     warmBuf = new Uint8Array(w * h);
     lampGlowBuf = new Uint8Array(w * h);
 
-    wGridW = Math.ceil(w / W_CELL) + 1;
-    wGridH = Math.ceil(h / W_CELL) + 1;
-    wCellHead = new Int16Array(wGridW * wGridH);
-
     waterCanvas = document.createElement("canvas");
     waterCanvas.width = w;
     waterCanvas.height = h;
     waterCtx = waterCanvas.getContext("2d");
     waterImgData = waterCtx.createImageData(w, h);
-    wfW = Math.ceil(w * 0.5);
-    wfH = Math.ceil(h * 0.5);
-    waterField = new Uint16Array(wfW * wfH);
-    waterSmooth = new Uint16Array(wfW * wfH);
-    waterVelField = new Float32Array(wfW * wfH);
+    wfW = Math.floor(w * 0.5);
+    wfH = Math.floor(h * 0.5);
+    waterMass = new Float32Array(wfW * wfH);
+    waterNext = new Float32Array(wfW * wfH);
+    waterFall = new Uint8Array(wfW * wfH);
+    solidMask = new Uint8Array(wfW * wfH);
+    hasWater = false;
     waterDirty = false;
   }
 
@@ -642,42 +626,140 @@
   }
 
   // =========================================================================
-  // WATER SIMULATION (O(N) Clavet Double-Density Relaxation + Fire/Body Coupling)
+  // UNLIMITED ONE-BODY EULERIAN WATER ENGINE (NO CAP, ZERO LAG, ZERO GLITCHES!)
   // =========================================================================
-  function spawnWaterDrop(x, y, vx, vy) {
-    let idx;
-    if (waterCount < MAX_WATER) {
-      idx = waterCount++;
-    } else {
-      // Recycle oldest drop gently so pouring never stalls
-      idx = Math.floor(Math.random() * MAX_WATER);
+  const W_RENDER_MIN = 0.04;
+  let wSizzleCooldown = 0;
+  let wPrevPourX = 0;
+  let wPrevPourY = 0;
+  let wWasPouring = false;
+
+  function getStableStateB(totalMass) {
+    if (totalMass <= W_MAX_MASS) return totalMass;
+    if (totalMass < 2 * W_MAX_MASS + W_COMPRESS) {
+      return (W_MAX_MASS * W_MAX_MASS + totalMass * W_COMPRESS) / (W_MAX_MASS + W_COMPRESS);
     }
-    wxArr[idx] = x;
-    wyArr[idx] = y;
-    wpxArr[idx] = x;
-    wpyArr[idx] = y;
-    wvxArr[idx] = vx;
-    wvyArr[idx] = vy;
+    return (totalMass + W_COMPRESS) * 0.5;
+  }
+
+  function pourWaterAt(px, py, isFlood) {
+    if (!waterMass || !world) return;
+    const minX = 3;
+    const maxX = Math.min(wfW - 4, (world.width - 7) >> 1);
+    const minY = 3;
+    const maxY = Math.min(wfH - 2, (world.floorY - 1) >> 1);
+
+    const cx = px * 0.5;
+    const cy = py * 0.5;
+    const rad = isFlood ? 4.6 : 1.45;
+    const r2 = rad * rad;
+    const addAmt = isFlood ? 0.26 : 0.24;
+    const capMass = isFlood ? 3.8 : 3.4;
+
+    const x0 = Math.max(minX, Math.floor(cx - rad));
+    const x1 = Math.min(maxX, Math.ceil(cx + rad));
+    const y0 = Math.max(minY, Math.floor(cy - rad));
+    const y1 = Math.min(maxY, Math.ceil(cy + rad));
+
+    for (let gy = y0; gy <= y1; gy++) {
+      const dy = gy + 0.5 - cy;
+      const dy2 = dy * dy;
+      const rowOff = gy * wfW;
+      for (let gx = x0; gx <= x1; gx++) {
+        const dx = gx + 0.5 - cx;
+        if (dx * dx + dy2 > r2) continue;
+        const idx = rowOff + gx;
+        if (solidMask && solidMask[idx]) continue;
+        const nv = waterMass[idx] + addAmt;
+        waterMass[idx] = nv > capMass ? capMass : nv;
+        hasWater = true;
+      }
+    }
   }
 
   function eraseWaterNear(cx, cy, radius) {
-    const r2 = radius * radius;
-    for (let i = waterCount - 1; i >= 0; i--) {
-      const dx = wxArr[i] - cx;
-      const dy = wyArr[i] - cy;
-      if (dx * dx + dy * dy <= r2) {
-        const last = waterCount - 1;
-        if (i !== last) {
-          wxArr[i] = wxArr[last];
-          wyArr[i] = wyArr[last];
-          wvxArr[i] = wvxArr[last];
-          wvyArr[i] = wvyArr[last];
-          wpxArr[i] = wpxArr[last];
-          wpyArr[i] = wpyArr[last];
+    if (!waterMass || !hasWater) return;
+    const gxC = cx * 0.5;
+    const gyC = cy * 0.5;
+    const gr = radius * 0.5;
+    const gr2 = gr * gr;
+    const x0 = Math.max(0, Math.floor(gxC - gr));
+    const x1 = Math.min(wfW - 1, Math.ceil(gxC + gr));
+    const y0 = Math.max(0, Math.floor(gyC - gr));
+    const y1 = Math.min(wfH - 1, Math.ceil(gyC + gr));
+    for (let gy = y0; gy <= y1; gy++) {
+      const dy = gy + 0.5 - gyC;
+      const dy2 = dy * dy;
+      const rowOff = gy * wfW;
+      for (let gx = x0; gx <= x1; gx++) {
+        const dx = gx + 0.5 - gxC;
+        if (dx * dx + dy2 <= gr2) {
+          waterMass[rowOff + gx] = 0;
+          waterFall[rowOff + gx] = 0;
         }
-        waterCount--;
       }
     }
+  }
+
+  function encodeWaterRLE() {
+    if (!hasWater || !waterMass || wfW <= 0 || wfH <= 0) return null;
+    const total = wfW * wfH;
+    let hasAny = false;
+    const parts = [];
+    let cur = Math.min(9, Math.floor(waterMass[0] * 9 + 0.49));
+    if (cur > 0) hasAny = true;
+    let run = 1;
+    for (let i = 1; i < total; i++) {
+      const q = Math.min(9, Math.floor(waterMass[i] * 9 + 0.49));
+      if (q > 0) hasAny = true;
+      if (q === cur) {
+        run++;
+      } else {
+        parts.push(cur + ":" + run);
+        cur = q;
+        run = 1;
+      }
+    }
+    if (!hasAny) return null;
+    parts.push(cur + ":" + run);
+    return parts.join(",");
+  }
+
+  function decodeWaterRLE(grid) {
+    if (!grid || !grid.rle || !grid.w || !grid.h || !waterMass) return;
+    const sw = grid.w;
+    const sh = grid.h;
+    const src = new Float32Array(sw * sh);
+    const tokens = grid.rle.split(",");
+    let ptr = 0;
+    for (let t = 0; t < tokens.length; t++) {
+      const colon = tokens[t].indexOf(":");
+      if (colon < 0) continue;
+      const q = parseInt(tokens[t].slice(0, colon), 10) || 0;
+      const cnt = parseInt(tokens[t].slice(colon + 1), 10) || 0;
+      const val = q / 9;
+      const end = Math.min(src.length, ptr + cnt);
+      for (let i = ptr; i < end; i++) src[i] = val;
+      ptr = end;
+    }
+    waterMass.fill(0);
+    waterNext.fill(0);
+    waterFall.fill(0);
+    let any = false;
+    for (let gy = 0; gy < wfH; gy++) {
+      const sy = Math.min(sh - 1, Math.floor((gy / wfH) * sh));
+      const sOff = sy * sw;
+      const dOff = gy * wfW;
+      for (let gx = 0; gx < wfW; gx++) {
+        const sx = Math.min(sw - 1, Math.floor((gx / wfW) * sw));
+        const v = src[sOff + sx];
+        if (v > W_MIN_MASS) {
+          waterMass[dOff + gx] = v;
+          any = true;
+        }
+      }
+    }
+    hasWater = any;
   }
 
   function spawnSteamPuff(x, y) {
@@ -709,28 +791,49 @@
     }
   }
 
-  function updateWaterSystem(dt) {
-    if (dt <= 0 || !world || !wCellHead) return;
+  // Push displaced water into nearest open neighbor cell (prefers UP -> splashes!)
+  const DISP_DIRS = [
+    [0, -1], [-1, -1], [1, -1], [-1, 0], [1, 0],
+    [0, -2], [-2, -1], [2, -1], [-1, -2], [1, -2],
+    [-2, 0], [2, 0], [0, 1], [-1, 1], [1, 1],
+    [0, -3], [-2, -2], [2, -2], [-3, 0], [3, 0],
+  ];
 
-    // 1. Pour smooth pressurized stream while holding left-click with Water tool
-    if (activeTool === "water" && pointer.inside && pointer.down && pointer.button === 0) {
-      waterPourAccum += dt * 78;
-      let spawned = 0;
-      while (waterPourAccum >= 1 && spawned < 5) {
-        waterPourAccum -= 1;
-        spawned++;
-        const jx = (Math.random() - 0.5) * 6.5;
-        const jy = (Math.random() - 0.5) * 4.5;
-        const ivx = Math.max(-240, Math.min(240, pointer.vx * 0.38)) + (Math.random() - 0.5) * 26;
-        const ivy = Math.max(-180, Math.min(240, pointer.vy * 0.35 + 48)) + (Math.random() - 0.5) * 18;
-        spawnWaterDrop(
-          Math.max(10, Math.min(world.width - 10, pointer.x + jx)),
-          Math.max(10, Math.min(world.floorY - 4, pointer.y + jy)),
-          ivx,
-          ivy
-        );
+  function displaceCellWater(gx, gy, amt, minX, maxX, minY, maxY) {
+    let found = 0;
+    let t0 = -1, t1 = -1, t2 = -1;
+    for (let k = 0; k < DISP_DIRS.length; k++) {
+      const nx = gx + DISP_DIRS[k][0];
+      const ny = gy + DISP_DIRS[k][1];
+      if (nx < minX || nx > maxX || ny < minY || ny > maxY) continue;
+      const nIdx = ny * wfW + nx;
+      if (!solidMask[nIdx]) {
+        if (found === 0) t0 = nIdx;
+        else if (found === 1) t1 = nIdx;
+        else { t2 = nIdx; found = 3; break; }
+        found++;
       }
     }
+    if (found > 0) {
+      const share = amt / found;
+      if (t0 >= 0) waterMass[t0] = Math.min(4.2, waterMass[t0] + share);
+      if (t1 >= 0) waterMass[t1] = Math.min(4.2, waterMass[t1] + share);
+      if (t2 >= 0) waterMass[t2] = Math.min(4.2, waterMass[t2] + share);
+      return;
+    }
+    // Fallback: search straight upward for open surface above stacked bodies
+    for (let ny = gy - 4; ny >= minY; ny--) {
+      const nIdx = ny * wfW + gx;
+      if (!solidMask[nIdx]) {
+        waterMass[nIdx] = Math.min(4.2, waterMass[nIdx] + amt);
+        return;
+      }
+    }
+  }
+
+  function updateWaterSystem(dt) {
+    if (dt <= 0 || !world || !waterMass) return;
+    if (wSizzleCooldown > 0) wSizzleCooldown = Math.max(0, wSizzleCooldown - dt);
 
     // Step rising steam puffs even if all water has evaporated
     for (let i = steamPuffs.length - 1; i >= 0; i--) {
@@ -746,269 +849,535 @@
       sp.y += sp.vy * dt;
     }
 
-    const n = waterCount;
-    if (n === 0) return;
+    const isPouring =
+      activeTool === "water" &&
+      pointer.inside &&
+      pointer.down &&
+      (pointer.button === 0 || pointer.button === 2);
+    const isFlood = pointer.button === 2;
 
-    const w = world.width;
-    const fy = world.floorY;
-    const leftWall = 8;
-    const rightWall = w - 8;
-    const topWall = 8;
-    const botWall = fy - 2;
-    const grav = world.gravity;
-    const substeps = 2;
-    const sdt = Math.min(0.014, dt / substeps);
-    const invSdt = 1 / Math.max(0.001, sdt);
-    const invCell = 1 / W_CELL;
+    if (!isPouring) {
+      wWasPouring = false;
+    }
+    if (!hasWater && !isPouring) return;
 
-    for (let step = 0; step < substeps; step++) {
-      // A. Gravity + viscosity drag + predict positions + build O(N) spatial hash
-      wCellHead.fill(-1);
-      for (let i = 0; i < n; i++) {
-        wvyArr[i] += grav * sdt;
-        wvxArr[i] *= 0.996;
-        wvyArr[i] *= 0.996;
-        wpxArr[i] = wxArr[i];
-        wpyArr[i] = wyArr[i];
-        wxArr[i] += wvxArr[i] * sdt;
-        wyArr[i] += wvyArr[i] * sdt;
+    const minX = 3;
+    const maxX = Math.min(wfW - 4, (world.width - 7) >> 1);
+    const minY = 3;
+    const maxY = Math.min(wfH - 2, (world.floorY - 1) >> 1);
 
-        const cx = Math.max(0, Math.min(wGridW - 1, (wxArr[i] * invCell) | 0));
-        const cy = Math.max(0, Math.min(wGridH - 1, (wyArr[i] * invCell) | 0));
-        const ci = cy * wGridW + cx;
-        wNext[i] = wCellHead[ci];
-        wCellHead[ci] = i;
-      }
-
-      // B. Double-Density Relaxation (incompressible pooling + silky surface tension!)
-      const rho0 = 2.4;
-      const stiff = 26 * sdt * sdt * 60;
-      const nearStiff = 82 * sdt * sdt * 60;
-      const neighIdx = wNeighIdx;
-      const neighQ = wNeighQ;
-      const neighDx = wNeighDx;
-      const neighDy = wNeighDy;
-
-      for (let i = 0; i < n; i++) {
-        const xi = wxArr[i];
-        const yi = wyArr[i];
-        const cx = Math.max(0, Math.min(wGridW - 1, (xi * invCell) | 0));
-        const cy = Math.max(0, Math.min(wGridH - 1, (yi * invCell) | 0));
-
-        let rho = 0;
-        let rhoNear = 0;
-        let nCnt = 0;
-
-        const minY = cy > 0 ? cy - 1 : 0;
-        const maxY = cy + 1 < wGridH ? cy + 1 : wGridH - 1;
-        const minX = cx > 0 ? cx - 1 : 0;
-        const maxX = cx + 1 < wGridW ? cx + 1 : wGridW - 1;
-
-        for (let gy = minY; gy <= maxY; gy++) {
-          const rOff = gy * wGridW;
-          for (let gx = minX; gx <= maxX; gx++) {
-            let j = wCellHead[rOff + gx];
-            while (j !== -1) {
-              if (j !== i) {
-                const dx = wxArr[j] - xi;
-                const dy = wyArr[j] - yi;
-                const d2 = dx * dx + dy * dy;
-                if (d2 < W_H2 && d2 > 1e-5) {
-                  const d = Math.sqrt(d2);
-                  const q = 1 - d * W_INV_H;
-                  rho += q * q;
-                  rhoNear += q * q * q;
-                  neighIdx[nCnt] = j;
-                  neighQ[nCnt] = q;
-                  neighDx[nCnt] = dx / d;
-                  neighDy[nCnt] = dy / d;
-                  nCnt++;
-                  if (nCnt >= 96) break;
-                }
-              }
-              j = wNext[j];
-            }
-            if (nCnt >= 96) break;
-          }
-          if (nCnt >= 96) break;
-        }
-
-        const P = stiff * (rho - rho0);
-        const Pnear = nearStiff * rhoNear;
-        let dispX = 0;
-        let dispY = 0;
-
-        for (let k = 0; k < nCnt; k++) {
-          const j = neighIdx[k];
-          const q = neighQ[k];
-          const nx = neighDx[k];
-          const ny = neighDy[k];
-          // Clamp displacement slightly for rock-solid zero-jitter stability
-          let D = (P * q + Pnear * q * q);
-          if (D > 2.2) D = 2.2;
-          else if (D < -0.55) D = -0.55;
-          const ox = nx * D * 0.5;
-          const oy = ny * D * 0.5;
-          wxArr[j] += ox;
-          wyArr[j] += oy;
-          dispX -= ox;
-          dispY -= oy;
-
-          // Gentle viscosity velocity coupling (smooth laminar flow!)
-          const rvx = wvxArr[j] - wvxArr[i];
-          const rvy = wvyArr[j] - wvyArr[i];
-          const vImp = 0.032 * q;
-          wvxArr[i] += rvx * vImp;
-          wvyArr[i] += rvy * vImp;
-        }
-        wxArr[i] += dispX;
-        wyArr[i] += dispY;
-      }
-
-      // C. Collisions with Walls, Ramps, & Dynamic Bodies (+ Buoyancy & Splashes!)
-      const bodies = world.bodies;
-      const bLen = bodies.length;
-      for (let i = 0; i < n; i++) {
-        let px = wxArr[i];
-        let py = wyArr[i];
-
-        for (let bi = 0; bi < bLen; bi++) {
-          const b = bodies[bi];
-          if (b.dead) continue;
-          const dx = px - b.x;
-          const dy = py - b.y;
-          const maxB = b.shape === "circle" ? b.r + 3 : (b.w + b.h) * 0.52 + 3;
-          if (dx * dx + dy * dy > maxB * maxB) continue;
-
-          if (b.shape === "circle") {
-            const d2 = dx * dx + dy * dy;
-            const rr = b.r + 2.2;
-            if (d2 < rr * rr) {
-              const d = Math.sqrt(d2) || 0.01;
-              const nx = dx / d;
-              const ny = dy / d;
-              const pen = rr - d;
-              px += nx * pen * 0.9;
-              py += ny * pen * 0.9;
-              if (b.invMass > 0) {
-                // Bouncy balls FLOAT cheerfully in water!
-                b.vy -= 145 * sdt * b.invMass;
-                b.vx += (wvxArr[i] - b.vx) * 0.012;
-                b.vy += (wvyArr[i] - b.vy) * 0.012;
-                wvxArr[i] += b.vx * 0.12;
-                wvyArr[i] += b.vy * 0.12;
-              }
-            }
-          } else {
-            const c = Math.cos(-b.angle);
-            const s = Math.sin(-b.angle);
-            const lx = dx * c - dy * s;
-            const ly = dx * s + dy * c;
-            const hw = b.w * 0.5 + 1.8;
-            const hh = b.h * 0.5 + 1.8;
-            if (Math.abs(lx) < hw && Math.abs(ly) < hh) {
-              const penX = hw - Math.abs(lx);
-              const penY = hh - Math.abs(ly);
-              let lnx = 0, lny = 0, pen = 0;
-              if (penX < penY) {
-                lnx = lx >= 0 ? 1 : -1;
-                pen = penX;
-              } else {
-                lny = ly >= 0 ? 1 : -1;
-                pen = penY;
-              }
-              const cw = Math.cos(b.angle);
-              const sw = Math.sin(b.angle);
-              const wnx = lnx * cw - lny * sw;
-              const wny = lnx * sw + lny * cw;
-              px += wnx * pen * 0.92;
-              py += wny * pen * 0.92;
-
-              if (b.invMass > 0) {
-                // Realistic material buoyancy: Crates float strongly, Pots half-float, Iron sinks!
-                const buoy = b.type === "crate" ? 265 : (b.type === "pot" || b.type === "firepot") ? 135 : b.type === "iron" ? 55 : 140;
-                b.vy -= buoy * sdt * b.invMass;
-                b.vx += (wvxArr[i] - b.vx) * (0.010 * b.invMass);
-                b.vy += (wvyArr[i] - b.vy) * (0.010 * b.invMass);
-                b.omega *= 0.996;
-                // Moving/falling objects splash water outward!
-                wvxArr[i] += b.vx * 0.16;
-                wvyArr[i] += b.vy * 0.16;
-              }
-
-              // Water extinguishes burning wooden crate pixels + spawns steam!
-              if (b.type === "crate" && b.burningCount > 0 && b.woodState) {
-                const ux = Math.max(0, Math.min(27, Math.round(lx + 14)));
-                const uy = Math.max(0, Math.min(27, Math.round(ly + 14)));
-                let doused = false;
-                for (let oy = -2; oy <= 2; oy++) {
-                  const ty = uy + oy;
-                  if (ty < 0 || ty >= 28) continue;
-                  for (let ox = -2; ox <= 2; ox++) {
-                    const tx = ux + ox;
-                    if (tx < 0 || tx >= 28) continue;
-                    const idx = ty * 28 + tx;
-                    if (b.woodState[idx] === 1) {
-                      b.woodState[idx] = 2;
-                      b.burningCount = Math.max(0, b.burningCount - 1);
-                      b.charredCount++;
-                      doused = true;
-                    }
-                  }
-                }
-                if (doused) {
-                  if (b.burningCount === 0) b.onFire = false;
-                  spawnSteamPuff(px, py);
-                  Sfx.play("fire_whoosh", 0.16, 1.75);
-                }
-              } else if (b.type === "firepot" && b.onFire && ly < -4) {
-                // Pouring water into a Fire Pot sizzles steam & cools it out!
-                if (Math.random() < 0.08) {
-                  spawnSteamPuff(b.x, b.y - 10);
-                  Sfx.play("fire_whoosh", 0.14, 1.80);
-                }
-                if (Math.random() < 0.012) {
-                  b.onFire = false;
-                  for (let k = 0; k < 5; k++) spawnSteamPuff(b.x, b.y - 10);
-                }
-              }
-            }
-          }
-        }
-
-        // Room boundary clamp (watertight walls & floor)
-        if (px < leftWall) px = leftWall;
-        else if (px > rightWall) px = rightWall;
-        if (py < topWall) py = topWall;
-        else if (py > botWall) py = botWall;
-
-        wxArr[i] = px;
-        wyArr[i] = py;
-
-        // Derive smooth velocity from relaxed displacement (PBF integration)
-        let nvx = (px - wpxArr[i]) * invSdt;
-        let nvy = (py - wpyArr[i]) * invSdt;
-        // Clamp extreme speeds to stay ultra-calm & stable
-        if (nvx > 360) nvx = 360; else if (nvx < -360) nvx = -360;
-        if (nvy > 380) nvy = 380; else if (nvy < -380) nvy = -380;
-        wvxArr[i] = nvx;
-        wvyArr[i] = nvy;
+    // 1. Build solid obstacle mask (walls + all live bodies) & displace water cleanly!
+    solidMask.fill(0);
+    for (let gy = 0; gy < wfH; gy++) {
+      const ro = gy * wfW;
+      if (gy < minY || gy > maxY) {
+        solidMask.fill(1, ro, ro + wfW);
+      } else {
+        for (let gx = 0; gx < minX; gx++) solidMask[ro + gx] = 1;
+        for (let gx = maxX + 1; gx < wfW; gx++) solidMask[ro + gx] = 1;
       }
     }
 
-    // D. Water cools 2D simulated fire heat-map & emits rising pixel steam!
+    const bodies = world.bodies;
+    const bLen = bodies.length;
+    const bodyBounds = [];
+
+    for (let bi = 0; bi < bLen; bi++) {
+      const b = bodies[bi];
+      if (b.dead) continue;
+      let gx0, gx1, gy0, gy1;
+      if (b.shape === "circle") {
+        const effR = Math.max(2, b.r - 0.8);
+        const effR2 = effR * effR;
+        gx0 = Math.max(minX, Math.floor((b.x - effR) * 0.5));
+        gx1 = Math.min(maxX, Math.floor((b.x + effR) * 0.5));
+        gy0 = Math.max(minY, Math.floor((b.y - effR) * 0.5));
+        gy1 = Math.min(maxY, Math.floor((b.y + effR) * 0.5));
+        for (let gy = gy0; gy <= gy1; gy++) {
+          const dy = gy * 2 + 1 - b.y;
+          const dy2 = dy * dy;
+          const ro = gy * wfW;
+          for (let gx = gx0; gx <= gx1; gx++) {
+            const dx = gx * 2 + 1 - b.x;
+            if (dx * dx + dy2 <= effR2) {
+              solidMask[ro + gx] = 1;
+            }
+          }
+        }
+      } else {
+        const hw = b.type === "ramp" ? b.w * 0.5 : Math.max(2, b.w * 0.5 - 0.8);
+        const hh = b.type === "ramp" ? Math.max(b.h * 0.5, 2.2) : Math.max(2, b.h * 0.5 - 0.8);
+        const c = Math.cos(b.angle);
+        const s = Math.sin(b.angle);
+        const ex = Math.abs(c) * hw + Math.abs(s) * hh;
+        const ey = Math.abs(s) * hw + Math.abs(c) * hh;
+        gx0 = Math.max(minX, Math.floor((b.x - ex) * 0.5));
+        gx1 = Math.min(maxX, Math.floor((b.x + ex) * 0.5));
+        gy0 = Math.max(minY, Math.floor((b.y - ey) * 0.5));
+        gy1 = Math.min(maxY, Math.floor((b.y + ey) * 0.5));
+        for (let gy = gy0; gy <= gy1; gy++) {
+          const dy = gy * 2 + 1 - b.y;
+          const ro = gy * wfW;
+          for (let gx = gx0; gx <= gx1; gx++) {
+            const dx = gx * 2 + 1 - b.x;
+            const lx = dx * c + dy * s;
+            const ly = -dx * s + dy * c;
+            if (Math.abs(lx) <= hw && Math.abs(ly) <= hh) {
+              solidMask[ro + gx] = 1;
+            }
+          }
+        }
+      }
+      bodyBounds.push({ b, gx0, gx1, gy0, gy1 });
+    }
+
+    // Displace any water trapped inside newly occupied solid cells (creates splashes & zero water loss!)
+    if (hasWater) {
+      for (let i = 0; i < bodyBounds.length; i++) {
+        const bb = bodyBounds[i];
+        let dispSum = 0;
+        for (let gy = bb.gy0; gy <= bb.gy1; gy++) {
+          const ro = gy * wfW;
+          for (let gx = bb.gx0; gx <= bb.gx1; gx++) {
+            const idx = ro + gx;
+            if (solidMask[idx] && waterMass[idx] > W_MIN_MASS) {
+              const m = waterMass[idx];
+              waterMass[idx] = 0;
+              dispSum += m;
+              displaceCellWater(gx, gy, m, minX, maxX, minY, maxY);
+            }
+          }
+        }
+        bb.dispSum = dispSum;
+      }
+    }
+
+    // 2. Fixed-rate Pressurized Eulerian Liquid Substeps (fast runny water + unbroken waterfalls!)
+    const grav = world.gravity;
+    const gravScale = grav === 0 ? 1.0 : Math.max(0.45, Math.min(1.6, grav / 540));
+    waterTickAccum += dt * 340 * gravScale;
+    let substeps = Math.min(7, Math.floor(waterTickAccum));
+    if (substeps === 0 && isPouring) substeps = 1;
+    if (substeps > 0) waterTickAccum = Math.min(1.5, Math.max(0, waterTickAccum - substeps));
+
+    for (let step = 0; step < substeps; step++) {
+      if (isPouring) {
+        if (wWasPouring && step === 0) {
+          const dist = Math.hypot(pointer.x - wPrevPourX, pointer.y - wPrevPourY);
+          const segs = Math.min(6, Math.max(1, Math.ceil(dist / (isFlood ? 7 : 3))));
+          for (let k = 1; k <= segs; k++) {
+            const u = k / segs;
+            pourWaterAt(
+              wPrevPourX + (pointer.x - wPrevPourX) * u,
+              wPrevPourY + (pointer.y - wPrevPourY) * u,
+              isFlood
+            );
+          }
+        } else {
+          pourWaterAt(pointer.x, pointer.y, isFlood);
+        }
+        wPrevPourX = pointer.x;
+        wPrevPourY = pointer.y;
+        wWasPouring = true;
+      }
+
+      if (!hasWater) break;
+
+      const isLastSub = step === substeps - 1;
+      if (isLastSub) waterFall.fill(0);
+      wScanFlip ^= 1;
+
+      const xStart = wScanFlip ? maxX : minX;
+      const xEnd = wScanFlip ? minX - 1 : maxX + 1;
+      const xDir = wScanFlip ? -1 : 1;
+
+      // In-place bottom-to-top Gauss-Seidel pass:
+      //  - 100% solid unbroken waterfalls (zero horizontal banding or dash glitches!)
+      //  - Instantaneous upward hydrostatic splashes & 2x faster self-leveling!
+      //  - Exact mass conservation & zero buffer-copy overhead!
+      for (let gy = maxY; gy >= minY; gy--) {
+        const ro = gy * wfW;
+        const roDn = ro + wfW;
+        const roUp = ro - wfW;
+        for (let gx = xStart; gx !== xEnd; gx += xDir) {
+          const idx = ro + gx;
+          let rem = waterMass[idx];
+          if (rem <= W_MIN_MASS || solidMask[idx]) continue;
+
+          const dnIdx = roDn + gx;
+          const solidDn = solidMask[dnIdx];
+          let mDn = 1.0;
+
+          // A. Gravity downward flow (100% continuous unbroken streams!)
+          if (grav > 0) {
+            if (!solidDn) {
+              mDn = waterMass[dnIdx];
+              let flow = getStableStateB(rem + mDn) - mDn;
+              if (flow > W_MIN_FLOW) {
+                if (mDn < 0.85) {
+                  // Free-falling waterfall: fast laminar drop + unbroken solid ribbon!
+                  flow = Math.min(rem, flow * 0.90);
+                  if (isLastSub) {
+                    waterFall[idx] = 1;
+                    waterFall[dnIdx] = 1;
+                  }
+                } else {
+                  flow = Math.min(rem, flow * 0.58);
+                }
+                waterMass[idx] -= flow;
+                waterMass[dnIdx] += flow;
+                rem -= flow;
+                mDn += flow;
+                if (rem <= W_MIN_MASS) continue;
+              }
+            }
+          } else {
+            // 0G mode: gentle isotropic diffusion downward
+            if (!solidDn) {
+              mDn = waterMass[dnIdx];
+              let flow = (rem - mDn) * 0.24;
+              if (flow > W_MIN_FLOW) {
+                flow = Math.min(rem, flow);
+                waterMass[idx] -= flow;
+                waterMass[dnIdx] += flow;
+                rem -= flow;
+                mDn += flow;
+              }
+            }
+          }
+
+          // A2. Diagonal downhill slide on slopes/waves/ramps (watertight around corners!)
+          if (grav > 0 && (solidDn || mDn > 0.78)) {
+            const dx1 = wScanFlip === 0 ? -1 : 1;
+            const dx2 = -dx1;
+            if (!solidMask[idx + dx1] && !solidMask[dnIdx + dx1]) {
+              const md1 = waterMass[dnIdx + dx1];
+              if (md1 < W_MAX_MASS) {
+                let fd = Math.min(rem, (W_MAX_MASS - md1) * 0.55);
+                if (fd > W_MIN_FLOW) {
+                  waterMass[idx] -= fd;
+                  waterMass[dnIdx + dx1] += fd;
+                  rem -= fd;
+                  if (rem <= W_MIN_MASS) continue;
+                }
+              }
+            }
+            if (!solidMask[idx + dx2] && !solidMask[dnIdx + dx2]) {
+              const md2 = waterMass[dnIdx + dx2];
+              if (md2 < W_MAX_MASS) {
+                let fd = Math.min(rem, (W_MAX_MASS - md2) * 0.55);
+                if (fd > W_MIN_FLOW) {
+                  waterMass[idx] -= fd;
+                  waterMass[dnIdx + dx2] += fd;
+                  rem -= fd;
+                  if (rem <= W_MIN_MASS) continue;
+                }
+              }
+            }
+          }
+
+          // B. Fast Horizontal flow (1-cell + 2-cell open-water bridge -> silky flat lake fast!)
+          const supported = grav === 0 || solidDn || mDn > 0.65;
+          const hRate = supported ? 0.48 : 0.015;
+          const hRate2 = supported ? 0.28 : 0;
+
+          if (wScanFlip === 0) {
+            if (!solidMask[idx - 1]) {
+              let fL = (rem - waterMass[idx - 1]) * hRate;
+              if (fL > W_MIN_FLOW) {
+                fL = Math.min(rem, fL);
+                waterMass[idx] -= fL;
+                waterMass[idx - 1] += fL;
+                rem -= fL;
+                if (rem <= W_MIN_MASS) continue;
+              }
+              if (hRate2 > 0 && !solidMask[idx - 2]) {
+                let fL2 = (rem - waterMass[idx - 2]) * hRate2;
+                if (fL2 > W_MIN_FLOW) {
+                  fL2 = Math.min(rem, fL2);
+                  waterMass[idx] -= fL2;
+                  waterMass[idx - 2] += fL2;
+                  rem -= fL2;
+                  if (rem <= W_MIN_MASS) continue;
+                }
+              }
+            }
+            if (!solidMask[idx + 1]) {
+              let fR = (rem - waterMass[idx + 1]) * hRate;
+              if (fR > W_MIN_FLOW) {
+                fR = Math.min(rem, fR);
+                waterMass[idx] -= fR;
+                waterMass[idx + 1] += fR;
+                rem -= fR;
+                if (rem <= W_MIN_MASS) continue;
+              }
+              if (hRate2 > 0 && !solidMask[idx + 2]) {
+                let fR2 = (rem - waterMass[idx + 2]) * hRate2;
+                if (fR2 > W_MIN_FLOW) {
+                  fR2 = Math.min(rem, fR2);
+                  waterMass[idx] -= fR2;
+                  waterMass[idx + 2] += fR2;
+                  rem -= fR2;
+                  if (rem <= W_MIN_MASS) continue;
+                }
+              }
+            }
+          } else {
+            if (!solidMask[idx + 1]) {
+              let fR = (rem - waterMass[idx + 1]) * hRate;
+              if (fR > W_MIN_FLOW) {
+                fR = Math.min(rem, fR);
+                waterMass[idx] -= fR;
+                waterMass[idx + 1] += fR;
+                rem -= fR;
+                if (rem <= W_MIN_MASS) continue;
+              }
+              if (hRate2 > 0 && !solidMask[idx + 2]) {
+                let fR2 = (rem - waterMass[idx + 2]) * hRate2;
+                if (fR2 > W_MIN_FLOW) {
+                  fR2 = Math.min(rem, fR2);
+                  waterMass[idx] -= fR2;
+                  waterMass[idx + 2] += fR2;
+                  rem -= fR2;
+                  if (rem <= W_MIN_MASS) continue;
+                }
+              }
+            }
+            if (!solidMask[idx - 1]) {
+              let fL = (rem - waterMass[idx - 1]) * hRate;
+              if (fL > W_MIN_FLOW) {
+                fL = Math.min(rem, fL);
+                waterMass[idx] -= fL;
+                waterMass[idx - 1] += fL;
+                rem -= fL;
+                if (rem <= W_MIN_MASS) continue;
+              }
+              if (hRate2 > 0 && !solidMask[idx - 2]) {
+                let fL2 = (rem - waterMass[idx - 2]) * hRate2;
+                if (fL2 > W_MIN_FLOW) {
+                  fL2 = Math.min(rem, fL2);
+                  waterMass[idx] -= fL2;
+                  waterMass[idx - 2] += fL2;
+                  rem -= fL2;
+                  if (rem <= W_MIN_MASS) continue;
+                }
+              }
+            }
+          }
+
+          // C. Hydrostatic upward pressure (U-bends, splash waves, & submerged pumping!)
+          const upIdx = roUp + gx;
+          if (!solidMask[upIdx]) {
+            const mUp = waterMass[upIdx];
+            if (grav === 0) {
+              let fU = (rem - mUp) * 0.24;
+              if (fU > W_MIN_FLOW) {
+                fU = Math.min(rem, fU);
+                waterMass[idx] -= fU;
+                waterMass[upIdx] += fU;
+              }
+            } else if (rem > W_MAX_MASS) {
+              let fU = rem - getStableStateB(rem + mUp);
+              if (fU > W_MIN_FLOW) {
+                fU = Math.min(rem, fU * 0.58);
+                waterMass[idx] -= fU;
+                waterMass[upIdx] += fU;
+              }
+            }
+          }
+        }
+      }
+
+      // On last substep, prune micro-dust & verify if any water remains
+      if (isLastSub) {
+        let any = false;
+        for (let gy = minY; gy <= maxY; gy++) {
+          const ro = gy * wfW;
+          for (let gx = minX; gx <= maxX; gx++) {
+            const idx = ro + gx;
+            const v = waterMass[idx];
+            if (v < W_MIN_MASS) {
+              waterMass[idx] = 0;
+            } else {
+              any = true;
+            }
+          }
+        }
+        hasWater = any;
+      }
+    }
+
+    if (!hasWater) return;
+
+    // 3. Smooth Archimedes Buoyancy, Wave Currents, Drag, & Water-Extinguishes-Fire Coupling!
+    for (let i = 0; i < bodyBounds.length; i++) {
+      const bb = bodyBounds[i];
+      const b = bb.b;
+      if (b.dead) continue;
+
+      const x0 = Math.max(minX, bb.gx0 - 1);
+      const x1 = Math.min(maxX, bb.gx1 + 1);
+      const y0 = Math.max(minY, bb.gy0 - 1);
+      const y1 = Math.min(maxY, bb.gy1 + 1);
+      const spanW = Math.max(1, bb.gx1 - bb.gx0 + 1);
+      const spanH = Math.max(1, bb.gy1 - bb.gy0 + 1);
+
+      let botSum = 0;
+      let sideSum = 0;
+      let topSum = 0;
+      let leftSum = 0;
+      let rightSum = 0;
+      let waterTouch = bb.dispSum || 0;
+
+      // Bottom edge perimeter
+      if (y1 <= maxY) {
+        const ro = y1 * wfW;
+        for (let gx = bb.gx0; gx <= bb.gx1; gx++) {
+          if (!solidMask[ro + gx]) {
+            const m = Math.min(1, waterMass[ro + gx]);
+            botSum += m;
+            waterTouch += m;
+          }
+        }
+      }
+      // Top edge perimeter
+      if (y0 >= minY) {
+        const ro = y0 * wfW;
+        for (let gx = bb.gx0; gx <= bb.gx1; gx++) {
+          if (!solidMask[ro + gx]) {
+            const m = Math.min(1, waterMass[ro + gx]);
+            topSum += m;
+            waterTouch += m;
+          }
+        }
+      }
+      // Left & right side edges
+      for (let gy = bb.gy0; gy <= bb.gy1; gy++) {
+        const ro = gy * wfW;
+        if (x0 >= minX && !solidMask[ro + x0]) {
+          const m = Math.min(1, waterMass[ro + x0]);
+          leftSum += m;
+          sideSum += m;
+          waterTouch += m;
+        }
+        if (x1 <= maxX && !solidMask[ro + x1]) {
+          const m = Math.min(1, waterMass[ro + x1]);
+          rightSum += m;
+          sideSum += m;
+          waterTouch += m;
+        }
+      }
+
+      if (waterTouch < 0.12) continue;
+
+      const botRatio = Math.min(1, botSum / spanW);
+      const sideRatio = Math.min(1, sideSum / (spanH * 2));
+      const topRatio = Math.min(1, topSum / spanW);
+      const submersion = Math.min(1, botRatio * 0.36 + sideRatio * 0.82 + topRatio * 0.20);
+
+      if (b.invMass > 0 && !b.pinned && submersion > 0.03) {
+        // Material densities: Balls & Crates float cheerfully, Pots half-float, Iron sinks!
+        const buoy =
+          b.type === "ball" ? 1.85 :
+          b.type === "crate" ? 1.58 :
+          (b.type === "pot" || b.type === "firepot") ? 1.15 :
+          b.type === "spring" ? 0.85 :
+          b.type === "iron" ? 0.30 : 1.15;
+
+        if (grav > 0) {
+          b.vy -= grav * buoy * submersion * dt;
+        }
+        // Horizontal current force from uneven water levels / pouring streams!
+        const currDiff = (leftSum - rightSum) / spanH;
+        b.vx += Math.max(-240, Math.min(240, currDiff * 115 * b.invMass)) * dt;
+
+        // Smooth fluid damping (no jitter!)
+        const hDrag = Math.exp(-submersion * 3.4 * dt);
+        const vDrag = Math.exp(-submersion * 4.4 * dt);
+        const aDrag = Math.exp(-submersion * 4.0 * dt);
+        b.vx *= hDrag;
+        b.vy *= vDrag;
+        b.omega *= aDrag;
+      }
+
+      // Water extinguishes burning crates & emits rising pixel steam!
+      if (b.type === "crate" && b.burningCount > 0 && b.woodState && submersion > 0.08) {
+        const c = Math.cos(-b.angle);
+        const s = Math.sin(-b.angle);
+        let doused = 0;
+        for (let gy = y0; gy <= y1; gy++) {
+          const ro = gy * wfW;
+          for (let gx = x0; gx <= x1; gx++) {
+            if (waterMass[ro + gx] < 0.14) continue;
+            const wx = gx * 2 + 1;
+            const wy = gy * 2 + 1;
+            const lx = (wx - b.x) * c - (wy - b.y) * s;
+            const ly = (wx - b.x) * s + (wy - b.y) * c;
+            const ux = Math.max(0, Math.min(27, Math.round(lx + 14)));
+            const uy = Math.max(0, Math.min(27, Math.round(ly + 14)));
+            for (let oy = -2; oy <= 2; oy++) {
+              const ty = uy + oy;
+              if (ty < 0 || ty >= 28) continue;
+              for (let ox = -2; ox <= 2; ox++) {
+                const tx = ux + ox;
+                if (tx < 0 || tx >= 28) continue;
+                const wi = ty * 28 + tx;
+                if (b.woodState[wi] === 1) {
+                  b.woodState[wi] = 2;
+                  b.burningCount = Math.max(0, b.burningCount - 1);
+                  b.charredCount++;
+                  doused++;
+                }
+              }
+            }
+          }
+        }
+        if (doused > 0) {
+          if (b.burningCount === 0) b.onFire = false;
+          spawnSteamPuff(b.x, b.y - 8);
+          if (wSizzleCooldown <= 0) {
+            Sfx.play("fire_whoosh", 0.16, 1.78);
+            wSizzleCooldown = 0.14;
+          }
+        }
+      } else if (b.type === "firepot" && b.onFire && (topRatio > 0.08 || submersion > 0.45)) {
+        if (Math.random() < dt * 10) {
+          spawnSteamPuff(b.x, b.y - 10);
+          if (wSizzleCooldown <= 0) {
+            Sfx.play("fire_whoosh", 0.14, 1.82);
+            wSizzleCooldown = 0.16;
+          }
+        }
+        if (topRatio > 0.18 || submersion > 0.62) {
+          b.onFire = false;
+          for (let k = 0; k < 5; k++) spawnSteamPuff(b.x, b.y - 10);
+        }
+      }
+    }
+
+    // 4. Water cools 2D simulated fire heat-map & emits rising pixel steam!
     if (heatA && fireCanvas && totalHeatEnergy > 15) {
       const fw = fireCanvas.width;
       const fh = fireCanvas.height;
-      for (let i = 0; i < n; i += 2) {
-        const ix = wxArr[i] | 0;
-        const iy = wyArr[i] | 0;
-        if (ix >= 7 && ix < fw - 7 && iy >= 7 && iy < fh - 2) {
-          if (heatA[iy * fw + ix] > 55) {
-            coolHeatRadius(ix, iy, 6);
-            if (Math.random() < 0.18) {
-              spawnSteamPuff(ix, iy);
-              Sfx.play("fire_whoosh", 0.15, 1.75);
+      for (let gy = minY; gy <= maxY; gy += 2) {
+        const py = gy << 1;
+        if (py < 7 || py >= fh - 2) continue;
+        const ro = gy * wfW;
+        const hOff = py * fw;
+        for (let gx = minX; gx <= maxX; gx += 2) {
+          const m = waterMass[ro + gx];
+          if (m < 0.14) continue;
+          const px = gx << 1;
+          if (px < 7 || px >= fw - 7) continue;
+          if (heatA[hOff + px] > 55) {
+            coolHeatRadius(px, py, 6);
+            waterMass[ro + gx] = Math.max(0, m - 0.05);
+            if (Math.random() < 0.25) {
+              spawnSteamPuff(px, py);
+              if (wSizzleCooldown <= 0) {
+                Sfx.play("fire_whoosh", 0.14, 1.78);
+                wSizzleCooldown = 0.15;
+              }
             }
           }
         }
@@ -1016,21 +1385,12 @@
     }
   }
 
-  // Smooth 5x5 quadratic kernel weights for cohesive half-res fluid scalar field
-  const W_KERN = [
-    12, 26, 34, 26, 12,
-    26, 56, 74, 56, 26,
-    34, 74, 98, 74, 34,
-    26, 56, 74, 56, 26,
-    12, 26, 34, 26, 12,
-  ];
-
   function renderCohesiveWater() {
-    if (!waterCanvas || !waterField) return;
+    if (!waterCanvas || !waterMass) return;
     const w = waterCanvas.width;
     const h = waterCanvas.height;
 
-    if (waterCount === 0) {
+    if (!hasWater) {
       if (waterDirty) {
         waterImgData.data.fill(0);
         waterCtx.putImageData(waterImgData, 0, 0);
@@ -1040,7 +1400,6 @@
       return;
     }
 
-    // 1. Clear only previous dirty region (ultra fast!)
     const data = waterImgData.data;
     if (waterDirty) {
       for (let y = wLastY0; y <= wLastY1; y++) {
@@ -1050,118 +1409,79 @@
       }
     }
 
-    let minFx = wfW - 1, maxFx = 0, minFy = wfH - 1, maxFy = 0;
-
-    // Track dirty coarse bounds & zero only used strip
-    for (let i = 0; i < waterCount; i++) {
-      const fx = (wxArr[i] * 0.5) | 0;
-      const fy = (wyArr[i] * 0.5) | 0;
-      if (fx - 3 < minFx) minFx = fx - 3;
-      if (fx + 3 > maxFx) maxFx = fx + 3;
-      if (fy - 3 < minFy) minFy = fy - 3;
-      if (fy + 3 > maxFy) maxFy = fy + 3;
-    }
-    minFx = Math.max(0, minFx);
-    maxFx = Math.min(wfW - 1, maxFx);
-    minFy = Math.max(0, minFy);
-    maxFy = Math.min(wfH - 1, maxFy);
-
-    for (let fy = minFy; fy <= maxFy; fy++) {
-      const off = fy * wfW;
-      waterField.fill(0, off + minFx, off + maxFx + 1);
-      waterSmooth.fill(0, off + minFx, off + maxFx + 1);
-      waterVelField.fill(0, off + minFx, off + maxFx + 1);
-    }
-
-    // 2. Splat cohesive 5x5 density kernel into half-res grid (fuses particles seamlessly!)
-    for (let i = 0; i < waterCount; i++) {
-      const cx = (wxArr[i] * 0.5) | 0;
-      const cy = (wyArr[i] * 0.5) | 0;
-      const spd = Math.abs(wvxArr[i]) + Math.abs(wvyArr[i]) * 0.5;
-      let ki = 0;
-      for (let oy = -2; oy <= 2; oy++) {
-        const gy = cy + oy;
-        if (gy < 0 || gy >= wfH) { ki += 5; continue; }
-        const rowOff = gy * wfW;
-        for (let ox = -2; ox <= 2; ox++) {
-          const gx = cx + ox;
-          const wt = W_KERN[ki++];
-          if (gx < 0 || gx >= wfW) continue;
-          const idx = rowOff + gx;
-          const nv = waterField[idx] + wt;
-          waterField[idx] = nv > 400 ? 400 : nv;
-          if (oy === 0 && ox === 0 && spd > waterVelField[idx]) waterVelField[idx] = spd;
-        }
-      }
-    }
-
-    // 3. One ultra-fast horizontal smoothing pass -> levels out flat calm water surfaces!
-    for (let fy = minFy; fy <= maxFy; fy++) {
-      const rowOff = fy * wfW;
-      for (let fx = minFx; fx <= maxFx; fx++) {
-        const idx = rowOff + fx;
-        const vL = fx > 0 ? waterField[idx - 1] : 0;
-        const vC = waterField[idx];
-        const vR = fx + 1 < wfW ? waterField[idx + 1] : 0;
-        waterSmooth[idx] = (vL + vC * 2 + vR) >> 2;
-      }
-    }
-
-    // 4. Extract cohesive liquid silhouette with 1px meniscus crest, depth shading, foam & fire reflections!
-    const THRESH = 92;
-    const waveTick = Math.floor(auraClock * 8);
+    const minX = 3;
+    const maxX = Math.min(wfW - 4, (world.width - 7) >> 1);
+    const minY = 3;
+    const maxY = Math.min(wfH - 2, (world.floorY - 1) >> 1);
     const maxPxY = world.floorY - 1;
     const minPxX = 6;
     const maxPxX = w - 7;
+    const waveTick = Math.floor(auraClock * 9);
 
-    for (let fy = minFy; fy <= maxFy; fy++) {
-      const rowOff = fy * wfW;
-      const py0 = fy << 1;
-      const py1 = py0 + 1;
+    let actMinX = wfW, actMaxX = -1, actMinY = wfH, actMaxY = -1;
+
+    for (let gy = minY; gy <= maxY; gy++) {
+      const ro = gy * wfW;
+      const py0 = gy << 1;
       if (py0 > maxPxY) continue;
 
-      for (let fx = minFx; fx <= maxFx; fx++) {
-        const idx = rowOff + fx;
-        const v = waterSmooth[idx];
-        if (v < THRESH) continue;
+      for (let gx = minX; gx <= maxX; gx++) {
+        const idx = ro + gx;
+        const m = waterMass[idx];
+        if (m < W_RENDER_MIN) continue;
 
-        const px0 = fx << 1;
-        const px1 = px0 + 1;
-        if (px1 < minPxX || px0 > maxPxX) continue;
+        if (gx < actMinX) actMinX = gx;
+        if (gx > actMaxX) actMaxX = gx;
+        if (gy < actMinY) actMinY = gy;
+        if (gy > actMaxY) actMaxY = gy;
 
-        const vUp = fy > 0 ? waterSmooth[idx - wfW] : 0;
-        const vDn = fy + 1 < wfH ? waterSmooth[idx + wfW] : 400;
-        const vLt = fx > 0 ? waterSmooth[idx - 1] : 400;
-        const vRt = fx + 1 < wfW ? waterSmooth[idx + 1] : 400;
+        const mUp = gy > minY ? waterMass[idx - wfW] : 0;
+        const mDn = gy < maxY ? waterMass[idx + wfW] : 1.0;
+        const mLt = gx > minX ? waterMass[idx - 1] : 1.0;
+        const mRt = gx < maxX ? waterMass[idx + 1] : 1.0;
+        const solidDn = gy >= maxY || solidMask[idx + wfW] !== 0;
+        const solidLt = gx <= minX || solidMask[idx - 1] !== 0;
+        const solidRt = gx >= maxX || solidMask[idx + 1] !== 0;
 
-        const isTop = vUp < THRESH;
-        const isEdge = vDn < THRESH || vLt < THRESH || vRt < THRESH;
-        const fastSplash = waterVelField[idx] > 78;
+        // Waterfall ribbon check: falling cells ALWAYS fill BOTH rows -> ZERO dash glitches!
+        const isFall = waterFall[idx] !== 0 || (!solidDn && mDn < 0.72);
+        const isSurface = !isFall && mUp < W_RENDER_MIN;
+        const isOpenEdge = !isFall && !isSurface && ((!solidLt && mLt < W_RENDER_MIN) || (!solidRt && mRt < W_RENDER_MIN));
 
-        // Measure depth below surface (0..3)
-        let depth = 0;
-        if (!isTop) {
-          depth = 1;
-          if (fy >= 2 && waterSmooth[idx - wfW * 2] >= THRESH) depth = 2;
-          if (fy >= 4 && waterSmooth[idx - wfW * 4] >= THRESH) depth = 3;
-        }
-
-        // Sample real scene light & fire glow at this water pixel!
+        // Sample real scene light & warm firelight glow at this pixel!
+        const px0 = gx << 1;
         const lIdx = Math.min(h - 1, py0) * w + Math.min(w - 1, px0);
         const lit = lightBuf ? lightBuf[lIdx] / 255 : 0.85;
         const warm = warmBuf ? warmBuf[lIdx] / 255 : 0;
-        const shade = Math.min(1.15, 0.42 + lit * 0.72);
+        const shade = Math.min(1.18, 0.42 + lit * 0.74);
 
         let r, g, b, a;
-        if (isTop) {
-          // Sparkling surface meniscus + firelight glint + splash foam!
-          const shimmer = ((fx * 3 + waveTick) & 7) === 0;
-          if (fastSplash || (shimmer && lit > 0.35)) {
+        let skipTopRow = false;
+
+        if (isFall) {
+          // Continuous shimmering aerated waterfall ribbon (NEVER skips top row!)
+          const foamStreak = ((gx + gy - waveTick) & 3) === 0;
+          if (foamStreak && lit > 0.25) {
+            r = Math.min(255, Math.round(192 * shade + warm * 60));
+            g = Math.min(255, Math.round(244 * shade + warm * 20));
+            b = Math.min(255, Math.round(255 * shade));
+            a = 216;
+          } else {
+            r = Math.min(255, Math.round(78 * shade + warm * 75));
+            g = Math.min(255, Math.round(198 * shade + warm * 28));
+            b = Math.min(255, Math.round(244 * shade));
+            a = m > 0.35 ? 202 : 178;
+          }
+        } else if (isSurface) {
+          // Smooth 1px sub-cell meniscus ONLY on calm supported surface cells!
+          skipTopRow = m < 0.48 && (solidDn || mDn >= 0.62);
+          const shimmer = ((gx * 3 + waveTick) & 7) === 0;
+          if (shimmer && lit > 0.32) {
             r = 228; g = 250; b = 255; a = 228;
-          } else if (warm > 0.25) {
+          } else if (warm > 0.24) {
             r = Math.min(255, Math.round(135 + warm * 120));
-            g = Math.min(255, Math.round(210 + warm * 25));
-            b = Math.round(235 - warm * 95);
+            g = Math.min(255, Math.round(212 + warm * 24));
+            b = Math.round(236 - warm * 92);
             a = 216;
           } else {
             r = Math.round(132 * shade);
@@ -1169,15 +1489,17 @@
             b = Math.round(252 * shade);
             a = 212;
           }
-        } else if (isEdge && depth >= 1) {
-          // Crisp unified outer pixel-art border (NOT around internal particles!)
-          r = Math.round(20 * shade);
-          g = Math.round(62 * shade);
-          b = Math.round(112 * shade);
-          a = 218;
+        } else if (isOpenEdge) {
+          r = Math.round(26 * shade);
+          g = Math.round(92 * shade);
+          b = Math.round(154 * shade);
+          a = 214;
         } else {
-          // Translucent depth-layered interior water with subtle caustics shimmer
-          const caustic = depth === 1 && (((fx + fy + waveTick) & 7) === 0);
+          // Unified continuous liquid body with depth gradient & animated caustics
+          let depth = 1;
+          if (gy >= minY + 2 && waterMass[idx - wfW * 2] >= W_RENDER_MIN) depth = 2;
+          if (gy >= minY + 5 && waterMass[idx - wfW * 5] >= W_RENDER_MIN) depth = 3;
+          const caustic = depth === 1 && (((gx + gy + waveTick) & 7) === 0);
           if (caustic) {
             r = Math.round(86 * shade);
             g = Math.round(204 * shade);
@@ -1205,8 +1527,6 @@
           }
         }
 
-        // 1px vertical meniscus interpolation on top-surface cells -> super smooth flat water lines!
-        const skipTopRow = isTop && v < THRESH + 42;
         const bodyR = Math.round(54 * shade);
         const bodyG = Math.round(176 * shade);
         const bodyB = Math.round(232 * shade);
@@ -1215,11 +1535,11 @@
           const py = py0 + dy;
           if (py > maxPxY) continue;
           if (dy === 0 && skipTopRow) continue;
-          const useCrest = isTop && (dy === 0 || skipTopRow);
-          const pr = useCrest ? r : (isTop ? bodyR : r);
-          const pg = useCrest ? g : (isTop ? bodyG : g);
-          const pb = useCrest ? b : (isTop ? bodyB : b);
-          const pa = useCrest ? a : (isTop ? 190 : a);
+          const useCrest = isSurface && (dy === 0 || skipTopRow);
+          const pr = useCrest ? r : (isSurface ? bodyR : r);
+          const pg = useCrest ? g : (isSurface ? bodyG : g);
+          const pb = useCrest ? b : (isSurface ? bodyB : b);
+          const pa = useCrest ? a : (isSurface ? 190 : a);
           const pRow = py * w;
           for (let dx = 0; dx < 2; dx++) {
             const px = px0 + dx;
@@ -1234,14 +1554,28 @@
       }
     }
 
-    wLastX0 = Math.max(0, minFx << 1);
-    wLastY0 = Math.max(0, minFy << 1);
-    wLastX1 = Math.min(w - 1, (maxFx << 1) + 1);
-    wLastY1 = Math.min(h - 1, (maxFy << 1) + 1);
-    waterDirty = true;
+    if (actMaxX >= actMinX && actMaxY >= actMinY) {
+      const nx0 = Math.max(0, actMinX << 1);
+      const ny0 = Math.max(0, actMinY << 1);
+      const nx1 = Math.min(w - 1, (actMaxX << 1) + 1);
+      const ny1 = Math.min(h - 1, (actMaxY << 1) + 1);
 
-    waterCtx.putImageData(waterImgData, 0, 0, wLastX0, wLastY0, wLastX1 - wLastX0 + 1, wLastY1 - wLastY0 + 1);
-    ctx.drawImage(waterCanvas, 0, 0);
+      // Union dirty upload rect with previous cleared rect so cleared pixels upload cleanly too!
+      const ux0 = waterDirty ? Math.min(wLastX0, nx0) : nx0;
+      const uy0 = waterDirty ? Math.min(wLastY0, ny0) : ny0;
+      const ux1 = waterDirty ? Math.max(wLastX1, nx1) : nx1;
+      const uy1 = waterDirty ? Math.max(wLastY1, ny1) : ny1;
+
+      wLastX0 = nx0; wLastY0 = ny0; wLastX1 = nx1; wLastY1 = ny1;
+      waterDirty = true;
+
+      waterCtx.putImageData(waterImgData, 0, 0, ux0, uy0, ux1 - ux0 + 1, uy1 - uy0 + 1);
+      ctx.drawImage(waterCanvas, 0, 0);
+    } else if (waterDirty) {
+      waterCtx.putImageData(waterImgData, 0, 0, wLastX0, wLastY0, wLastX1 - wLastX0 + 1, wLastY1 - wLastY0 + 1);
+      waterDirty = false;
+    }
+
     renderSteamPuffs();
   }
 
@@ -1706,6 +2040,11 @@
     dragState = null;
     rampDraft = null;
     fireBolts.length = 0;
+    if (waterMass) waterMass.fill(0);
+    if (waterNext) waterNext.fill(0);
+    if (waterFall) waterFall.fill(0);
+    hasWater = false;
+    steamPuffs.length = 0;
     whip.armed = false;
     whip.peakSpeed = 0;
     if (heatA) heatA.fill(0);
@@ -1932,7 +2271,22 @@
   }
 
   function renderPlacePreview(lights) {
-    if (!pointer.inside || dragState || rampDraft || !PLACEABLE_TOOLS.has(activeTool)) return;
+    if (!pointer.inside || dragState || rampDraft) return;
+    if (activeTool === "water") {
+      const isFlood = pointer.down && pointer.button === 2;
+      const r = isFlood ? 11 : 4;
+      const ix = Math.round(pointer.x);
+      const iy = Math.round(pointer.y);
+      ctx.save();
+      ctx.fillStyle = isFlood ? "rgba(134, 232, 255, 0.85)" : "rgba(134, 232, 255, 0.70)";
+      ctx.fillRect(ix - r, iy - r, 3, 1); ctx.fillRect(ix - r, iy - r, 1, 3);
+      ctx.fillRect(ix + r - 2, iy - r, 3, 1); ctx.fillRect(ix + r, iy - r, 1, 3);
+      ctx.fillRect(ix - r, iy + r, 3, 1); ctx.fillRect(ix - r, iy + r - 2, 1, 3);
+      ctx.fillRect(ix + r - 2, iy + r, 3, 1); ctx.fillRect(ix + r, iy + r - 2, 1, 3);
+      ctx.restore();
+      return;
+    }
+    if (!PLACEABLE_TOOLS.has(activeTool)) return;
     const tool = activeTool;
     const x = pointer.x;
     const y = pointer.y;
@@ -2116,7 +2470,7 @@
     pointer.down = true;
     pointer.button = e.button;
 
-    if (e.button === 2 || activeTool === "erase") {
+    if ((e.button === 2 && activeTool !== "water") || activeTool === "erase") {
       eraseWaterNear(x, y, 16);
       const hit = world.findBodyAt(x, y);
       if (hit) world.removeBody(hit);
@@ -2165,14 +2519,7 @@
     }
 
     if (activeTool === "water") {
-      for (let k = 0; k < 5; k++) {
-        spawnWaterDrop(
-          Math.max(10, Math.min(world.width - 10, x + (Math.random() - 0.5) * 8)),
-          Math.max(10, Math.min(world.floorY - 4, y + (Math.random() - 0.5) * 6)),
-          (Math.random() - 0.5) * 35,
-          35 + Math.random() * 25
-        );
-      }
+      pourWaterAt(x, y, e.button === 2);
       return;
     }
 
@@ -2193,7 +2540,7 @@
     pointer.y = y;
     pointer.inside = true;
 
-    if (pointer.down && (pointer.button === 2 || activeTool === "erase")) {
+    if (pointer.down && ((pointer.button === 2 && activeTool !== "water") || activeTool === "erase")) {
       eraseWaterNear(x, y, 16);
       const hit = world.findBodyAt(x, y);
       if (hit) world.removeBody(hit);
@@ -2313,17 +2660,14 @@
       }
       items.push(entry);
     }
-    const waterList = [];
-    for (let i = 0; i < waterCount; i++) {
-      waterList.push([+(wxArr[i] / world.width).toFixed(4), +(world.floorY - wyArr[i]).toFixed(1)]);
-    }
+    const waterRle = encodeWaterRLE();
     return {
-      v: 1,
-      count: items.length + (waterList.length > 0 ? 1 : 0),
+      v: 2,
+      count: items.length + (waterRle ? 1 : 0),
       lampOn,
       gravIdx,
       bodies: items,
-      water: waterList,
+      waterGrid: waterRle ? { w: wfW, h: wfH, rle: waterRle } : null,
     };
   }
 
@@ -2331,7 +2675,10 @@
     dragState = null;
     rampDraft = null;
     fireBolts.length = 0;
-    waterCount = 0;
+    if (waterMass) waterMass.fill(0);
+    if (waterNext) waterNext.fill(0);
+    if (waterFall) waterFall.fill(0);
+    hasWater = false;
     steamPuffs.length = 0;
     whip.armed = false;
     whip.peakSpeed = 0;
@@ -2396,13 +2743,8 @@
         b.onFire = burn > 0;
       }
     }
-    if (Array.isArray(snap.water)) {
-      for (const wp of snap.water) {
-        if (!Array.isArray(wp) || wp.length < 2) continue;
-        const x = Math.max(10, Math.min(world.width - 10, wp[0] * world.width));
-        const y = Math.max(10, Math.min(world.floorY - 3, world.floorY - wp[1]));
-        spawnWaterDrop(x, y, 0, 0);
-      }
+    if (snap.waterGrid && typeof snap.waterGrid.rle === "string") {
+      decodeWaterRLE(snap.waterGrid);
     }
     Sfx.play("switch", 0.45, 1.08);
   }
