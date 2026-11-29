@@ -22,7 +22,8 @@
   const potCornerIcon = document.getElementById("pot-corner-icon");
   const potSwapLabel = document.getElementById("pot-swap-label");
 
-  const PIXEL_SCALE = 2;
+  const PIXEL_SCALE = 1.65;
+  const MAX_CANVAS_PIXELS = 500000;
   const FLOOR_HEIGHT = 22;
 
   let world = null;
@@ -94,7 +95,14 @@
   let lightImgData = null;
   let lightBuf = null;
   let warmBuf = null;
+  let coolBuf = null;
   let lampGlowBuf = null;
+
+  // Lightning ability state (mouse sparks, tap-click zap closest, hold-click aim direction!)
+  const lightningBolts = [];
+  let lightningAim = null;
+  let lightningSparkAccum = 0;
+  let lightningSfxCooldown = 0;
 
   // =========================================================================
   // UNLIMITED ONE-BODY EULERIAN PIXEL-ART WATER ENGINE (ZERO LAG, NO CAP!)
@@ -175,6 +183,7 @@
     lightImgData = lightCtx.createImageData(w, h);
     lightBuf = new Uint8Array(w * h);
     warmBuf = new Uint8Array(w * h);
+    coolBuf = new Uint8Array(w * h);
     lampGlowBuf = new Uint8Array(w * h);
 
     waterCanvas = document.createElement("canvas");
@@ -276,8 +285,16 @@
 
   function resizeCanvas() {
     const rect = stageWrap.getBoundingClientRect();
-    const w = Math.max(320, Math.floor(rect.width / PIXEL_SCALE));
-    const h = Math.max(200, Math.floor(rect.height / PIXEL_SCALE));
+    let rawW = Math.max(460, rect.width / PIXEL_SCALE);
+    let rawH = Math.max(280, rect.height / PIXEL_SCALE);
+    const pix = rawW * rawH;
+    if (pix > MAX_CANVAS_PIXELS) {
+      const s = Math.sqrt(MAX_CANVAS_PIXELS / pix);
+      rawW *= s;
+      rawH *= s;
+    }
+    const w = Math.max(460, Math.floor(rawW / 2) * 2);
+    const h = Math.max(280, Math.floor(rawH / 2) * 2);
     if (canvas.width === w && canvas.height === h) return;
     canvas.width = w;
     canvas.height = h;
@@ -861,50 +878,93 @@
     [0, -3], [-2, -2], [2, -2], [-3, 0], [3, 0],
   ];
 
+  function depositDisplacedWater(nx, ny, amt) {
+    const nIdx = ny * wfW + nx;
+    waterMass[nIdx] += amt;
+    if (ny < wActMinY) wActMinY = ny;
+    if (ny > wActMaxY) wActMaxY = ny;
+  }
+
   function displaceCellWater(gx, gy, amt, minX, maxX, minY, maxY) {
+    // Pass 1: Prefer nearby UNFILLED open cells so displaced water visibly raises the waterline
+    // instead of hiding over-compressed underneath sitting/dragged objects!
     let found = 0;
-    let t0 = -1, t1 = -1, t2 = -1;
+    let tx0 = 0, ty0 = 0, tx1 = 0, ty1 = 0, tx2 = 0, ty2 = 0;
+    for (let k = 0; k < DISP_DIRS.length; k++) {
+      const nx = gx + DISP_DIRS[k][0];
+      const ny = gy + DISP_DIRS[k][1];
+      if (nx < minX || nx > maxX || ny < minY || ny > maxY) continue;
+      const nIdx = ny * wfW + nx;
+      if (!solidMask[nIdx] && waterMass[nIdx] < W_MAX_MASS * 0.98) {
+        if (found === 0) { tx0 = nx; ty0 = ny; }
+        else if (found === 1) { tx1 = nx; ty1 = ny; }
+        else { tx2 = nx; ty2 = ny; found = 3; break; }
+        found++;
+      }
+    }
+    if (found > 0) {
+      const share = amt / found;
+      depositDisplacedWater(tx0, ty0, share);
+      if (found > 1) depositDisplacedWater(tx1, ty1, share);
+      if (found > 2) depositDisplacedWater(tx2, ty2, share);
+      return;
+    }
+
+    // Pass 2: Search upward column (and ±1 adjacent rim) for the open water surface above the object!
+    for (let ny = gy - 1; ny >= minY; ny--) {
+      const ro = ny * wfW;
+      if (!solidMask[ro + gx] && waterMass[ro + gx] < W_MAX_MASS * 0.98) {
+        depositDisplacedWater(gx, ny, amt);
+        return;
+      }
+      if (gx > minX && !solidMask[ro + gx - 1] && waterMass[ro + gx - 1] < W_MAX_MASS * 0.98) {
+        depositDisplacedWater(gx - 1, ny, amt);
+        return;
+      }
+      if (gx < maxX && !solidMask[ro + gx + 1] && waterMass[ro + gx + 1] < W_MAX_MASS * 0.98) {
+        depositDisplacedWater(gx + 1, ny, amt);
+        return;
+      }
+    }
+
+    // Pass 3: Fall back to nearest open neighbor (even if full) so water is pressurized out cleanly
     for (let k = 0; k < DISP_DIRS.length; k++) {
       const nx = gx + DISP_DIRS[k][0];
       const ny = gy + DISP_DIRS[k][1];
       if (nx < minX || nx > maxX || ny < minY || ny > maxY) continue;
       const nIdx = ny * wfW + nx;
       if (!solidMask[nIdx]) {
-        if (found === 0) t0 = nIdx;
-        else if (found === 1) t1 = nIdx;
-        else { t2 = nIdx; found = 3; break; }
+        if (found === 0) { tx0 = nx; ty0 = ny; }
+        else if (found === 1) { tx1 = nx; ty1 = ny; }
+        else { tx2 = nx; ty2 = ny; found = 3; break; }
         found++;
       }
     }
     if (found > 0) {
       const share = amt / found;
-      if (t0 >= 0) waterMass[t0] += share;
-      if (t1 >= 0) waterMass[t1] += share;
-      if (t2 >= 0) waterMass[t2] += share;
+      depositDisplacedWater(tx0, ty0, share);
+      if (found > 1) depositDisplacedWater(tx1, ty1, share);
+      if (found > 2) depositDisplacedWater(tx2, ty2, share);
       return;
     }
-    // Expanding upward column search
-    for (let ny = gy - 4; ny >= minY; ny--) {
-      const nIdx = ny * wfW + gx;
-      if (!solidMask[nIdx]) {
-        waterMass[nIdx] += amt;
-        return;
-      }
-    }
-    // Guaranteed lossless fallback: expanding box ring so ZERO water is ever deleted!
-    for (let rad = 4; rad <= 24; rad += 2) {
+
+    // Pass 4: Guaranteed room-wide expanding ring fallback (checks ALL 4 edges -> ZERO water ever lost!)
+    const maxRad = Math.max(wfW, wfH);
+    for (let rad = 4; rad <= maxRad; rad += 2) {
       const y0 = Math.max(minY, gy - rad);
       const y1 = Math.min(maxY, gy + rad);
       const x0 = Math.max(minX, gx - rad);
       const x1 = Math.min(maxX, gx + rad);
+      const roTop = y0 * wfW;
+      const roBot = y1 * wfW;
+      for (let nx = x0; nx <= x1; nx++) {
+        if (!solidMask[roTop + nx]) { depositDisplacedWater(nx, y0, amt); return; }
+        if (!solidMask[roBot + nx]) { depositDisplacedWater(nx, y1, amt); return; }
+      }
       for (let ny = y0; ny <= y1; ny++) {
         const ro = ny * wfW;
-        if (!solidMask[ro + x0]) { waterMass[ro + x0] += amt; return; }
-        if (!solidMask[ro + x1]) { waterMass[ro + x1] += amt; return; }
-      }
-      const roTop = y0 * wfW;
-      for (let nx = x0; nx <= x1; nx++) {
-        if (!solidMask[roTop + nx]) { waterMass[roTop + nx] += amt; return; }
+        if (!solidMask[ro + x0]) { depositDisplacedWater(x0, ny, amt); return; }
+        if (!solidMask[ro + x1]) { depositDisplacedWater(x1, ny, amt); return; }
       }
     }
   }
@@ -1116,13 +1176,12 @@
           const ro = gy * wfW;
           for (let gx = bb.gx0; gx <= bb.gx1; gx++) {
             const idx = ro + gx;
-            if (solidMask[idx] && waterMass[idx] > W_MIN_MASS) {
+            if (solidMask[idx] && waterMass[idx] > 0) {
               const m = waterMass[idx];
               waterMass[idx] = 0;
               waterVx[idx] = 0;
               dispSum += m;
               displaceCellWater(gx, gy, m, minX, maxX, minY, maxY);
-              if (gy - 3 < wActMinY) wActMinY = Math.max(minY, gy - 3);
             }
           }
         }
@@ -1197,8 +1256,9 @@
         for (let gx = xStart; gx !== xEnd; gx += xDir) {
           const idx = ro + gx;
           let rem = waterMass[idx];
-          if (rem <= W_MIN_MASS || solidMask[idx]) continue;
+          if (rem <= 0 || solidMask[idx]) continue;
           rowHasWater = true;
+          if (rem <= W_MIN_MASS) continue;
 
           const dnIdx = roDn + gx;
           const solidDn = solidMask[dnIdx];
@@ -1364,7 +1424,7 @@
           }
           if (rem <= W_MIN_MASS) continue;
 
-          // C. Hydrostatic upward pressure (U-bends, splash waves, & submerged pumping!)
+          // C. Hydrostatic upward pressure (U-bends, splash waves, & squeezing out from under objects!)
           const upIdx = roUp + gx;
           if (!solidMask[upIdx]) {
             const mUp = waterMass[upIdx];
@@ -1381,9 +1441,33 @@
             } else if (rem > W_MAX_MASS) {
               let fU = rem - getStableStateB(rem + mUp);
               if (fU > W_MIN_FLOW) {
-                fU = Math.min(rem, fU * 0.64);
+                fU = Math.min(rem, fU * 0.72);
                 waterMass[idx] -= fU;
                 waterMass[upIdx] += fU;
+                if (gy - 1 < nextMinY) nextMinY = gy - 1;
+              }
+            }
+          } else if (grav > 0 && rem > W_MAX_MASS) {
+            // Pressure escape around the bottom edge of floating/sinking objects so mass never hides compressed!
+            const d1 = wScanFlip === 0 ? -1 : 1;
+            const d2 = -d1;
+            const excess = (rem - W_MAX_MASS) * 0.65;
+            if (!solidMask[idx + d1] && !solidMask[upIdx + d1]) {
+              const fE = Math.min(rem - W_MAX_MASS, excess);
+              if (fE > W_MIN_FLOW) {
+                waterMass[idx] -= fE;
+                waterMass[upIdx + d1] += fE;
+                waterVx[upIdx + d1] = Math.max(-2.6, Math.min(2.6, waterVx[upIdx + d1] + d1 * fE * 0.45));
+                rem -= fE;
+                if (gy - 1 < nextMinY) nextMinY = gy - 1;
+              }
+            }
+            if (rem > W_MAX_MASS && !solidMask[idx + d2] && !solidMask[upIdx + d2]) {
+              const fE = Math.min(rem - W_MAX_MASS, (rem - W_MAX_MASS) * 0.65);
+              if (fE > W_MIN_FLOW) {
+                waterMass[idx] -= fE;
+                waterMass[upIdx + d2] += fE;
+                waterVx[upIdx + d2] = Math.max(-2.6, Math.min(2.6, waterVx[upIdx + d2] + d2 * fE * 0.45));
                 if (gy - 1 < nextMinY) nextMinY = gy - 1;
               }
             }
@@ -1953,6 +2037,519 @@
   // =========================================================================
   // REAL MULTI-SOURCE LIGHTING (Overhead Lamp + All Fire Sources + Flaming Shards)
   // =========================================================================
+  // =========================================================================
+  // PIXEL-ART LIGHTNING ENGINE (Mouse Sparks, Tap Closest Zap, Hold Aim Direction!)
+  // =========================================================================
+  function drawPixelLine(x0, y0, x1, y1, col) {
+    let ix0 = Math.round(x0);
+    let iy0 = Math.round(y0);
+    const ix1 = Math.round(x1);
+    const iy1 = Math.round(y1);
+    const dx = Math.abs(ix1 - ix0);
+    const dy = Math.abs(iy1 - iy0);
+    const sx = ix0 < ix1 ? 1 : -1;
+    const sy = iy0 < iy1 ? 1 : -1;
+    let err = dx - dy;
+    ctx.fillStyle = col;
+    for (let guard = 0; guard < 1200; guard++) {
+      ctx.fillRect(ix0, iy0, 1, 1);
+      if (ix0 === ix1 && iy0 === iy1) break;
+      const e2 = err << 1;
+      if (e2 > -dy) { err -= dy; ix0 += sx; }
+      if (e2 < dx) { err += dx; iy0 += sy; }
+    }
+  }
+
+  function generateBoltPoints(x1, y1, x2, y2, jitterAmp, subdivs = 4) {
+    let pts = [{ x: x1, y: y1 }, { x: x2, y: y2 }];
+    let amp = jitterAmp;
+    for (let s = 0; s < subdivs; s++) {
+      const next = [pts[0]];
+      for (let i = 0; i < pts.length - 1; i++) {
+        const a = pts[i];
+        const b = pts[i + 1];
+        const mx = (a.x + b.x) * 0.5;
+        const my = (a.y + b.y) * 0.5;
+        const dx = b.x - a.x;
+        const dy = b.y - a.y;
+        const len = Math.hypot(dx, dy) || 1;
+        const off = (Math.random() - 0.5) * 2 * amp;
+        next.push({ x: mx + (-dy / len) * off, y: my + (dx / len) * off });
+        next.push(b);
+      }
+      pts = next;
+      amp *= 0.56;
+    }
+    return pts;
+  }
+
+  function spawnElectricSparks(x, y, count, speed = 95) {
+    if (!world) return;
+    for (let i = 0; i < count; i++) {
+      const a = Math.random() * Math.PI * 2;
+      const spd = (0.35 + Math.random() * 0.85) * speed;
+      world.particles.push({
+        kind: "electric_spark",
+        x: x + (Math.random() - 0.5) * 3,
+        y: y + (Math.random() - 0.5) * 3,
+        vx: Math.cos(a) * spd,
+        vy: Math.sin(a) * spd - 12,
+        life: 0.10 + Math.random() * 0.16,
+        maxLife: 0.26,
+        size: Math.random() < 0.28 ? 2 : 1,
+      });
+    }
+  }
+
+  function closestPointOnBody(b, x, y) {
+    if (b.shape === "circle") {
+      const dx = x - b.x;
+      const dy = y - b.y;
+      const d = Math.hypot(dx, dy);
+      if (d <= b.r) return { x, y, dist: 0 };
+      return {
+        x: b.x + (dx / d) * b.r,
+        y: b.y + (dy / d) * b.r,
+        dist: d - b.r,
+      };
+    }
+    const c = Math.cos(-b.angle);
+    const s = Math.sin(-b.angle);
+    const dx = x - b.x;
+    const dy = y - b.y;
+    const lx = dx * c - dy * s;
+    const ly = dx * s + dy * c;
+    const hw = b.w * 0.5;
+    const hh = b.h * 0.5;
+    const clx = Math.max(-hw, Math.min(hw, lx));
+    const cly = Math.max(-hh, Math.min(hh, ly));
+    const rc = Math.cos(b.angle);
+    const rs = Math.sin(b.angle);
+    const wx = b.x + clx * rc - cly * rs;
+    const wy = b.y + clx * rs + cly * rc;
+    return { x: wx, y: wy, dist: Math.hypot(x - wx, y - wy) };
+  }
+
+  function findClosestBody(x, y, excludeSet = null) {
+    if (!world || world.bodies.length === 0) return null;
+    let best = null;
+    let bestScore = Infinity;
+    for (const b of world.bodies) {
+      if (b.dead || (excludeSet && excludeSet.has(b))) continue;
+      const cp = closestPointOnBody(b, x, y);
+      // Slight priority for dynamic toys over static ramps when almost equidistant
+      const score = cp.dist + (b.isStatic ? 12 : 0);
+      if (score < bestScore) {
+        bestScore = score;
+        best = { body: b, hitX: cp.x, hitY: cp.y, dist: cp.dist };
+      }
+    }
+    return best;
+  }
+
+  function raycastLightning(sx, sy, dirX, dirY) {
+    const len = Math.hypot(dirX, dirY) || 1;
+    const ux = dirX / len;
+    const uy = dirY / len;
+    const maxDist = Math.hypot(world.width, world.height);
+    const startedInWater = isWaterNearWorld(sx, sy);
+    let px = sx;
+    let py = sy;
+    const step = 2.5;
+    for (let d = 5; d <= maxDist; d += step) {
+      px = sx + ux * d;
+      py = sy + uy * d;
+      if (px <= 7 || px >= world.width - 8 || py <= 7 || py >= world.floorY - 1) {
+        return {
+          hitX: Math.max(7, Math.min(world.width - 8, px)),
+          hitY: Math.max(7, Math.min(world.floorY - 1, py)),
+          body: null,
+          hitWater: false,
+        };
+      }
+      const hit = world.findBodyAt(px, py);
+      if (hit && !hit.dead) {
+        return { hitX: px, hitY: py, body: hit, hitWater: false };
+      }
+      if (!startedInWater && d >= 8 && isWaterNearWorld(px, py)) {
+        return { hitX: px, hitY: py, body: null, hitWater: true };
+      }
+    }
+    return { hitX: px, hitY: py, body: null, hitWater: false };
+  }
+
+  function electrifyWaterAt(wx, wy, power, zappedSet) {
+    if (!hasWater || !waterMass) return;
+    const minX = 3;
+    const maxX = Math.min(wfW - 4, (world.width - 7) >> 1);
+    const minY = 3;
+    const maxY = Math.min(wfH - 2, (world.floorY - 1) >> 1);
+    const cx = Math.floor(wx * 0.5);
+    const cy = Math.floor(wy * 0.5);
+    const radCells = 34;
+
+    const arcTargets = [];
+    for (let gy = Math.max(minY, cy - 16); gy <= Math.min(maxY, cy + 16); gy++) {
+      const ro = gy * wfW;
+      for (let gx = Math.max(minX, cx - radCells); gx <= Math.min(maxX, cx + radCells); gx++) {
+        const idx = ro + gx;
+        if (waterMass[idx] < 0.08) continue;
+        const d = Math.hypot(gx - cx, gy - cy);
+        if (d > radCells) continue;
+        const push = (1 - d / radCells) * 1.45 * power;
+        if (gx !== cx) {
+          const nv = waterVx[idx] + (gx > cx ? push : -push);
+          waterVx[idx] = nv > 3.0 ? 3.0 : nv < -3.0 ? -3.0 : nv;
+        }
+        if (gy > minY && waterMass[idx - wfW] < 0.04 && d > 8 && Math.random() < 0.06) {
+          arcTargets.push({ x: gx * 2 + 1, y: gy * 2 + 1 });
+        }
+      }
+    }
+
+    for (let k = 0; k < Math.min(3, arcTargets.length); k++) {
+      const t = arcTargets[Math.floor(Math.random() * arcTargets.length)];
+      const pts = generateBoltPoints(wx, wy, t.x, t.y, 6, 3);
+      lightningBolts.push({
+        x1: wx, y1: wy, x2: t.x, y2: t.y,
+        pts, forks: [],
+        life: 0.16 + Math.random() * 0.08,
+        maxLife: 0.24,
+        jitterTimer: 0.03,
+        power: power * 0.7,
+        isChain: true,
+      });
+      spawnElectricSparks(t.x, t.y, 4, 70);
+      spawnSteamPuff(t.x, t.y);
+    }
+
+    for (const b of world.bodies) {
+      if (b.dead || zappedSet.has(b)) continue;
+      if (Math.hypot(b.x - wx, b.y - wy) > 150) continue;
+      const halfH = b.shape === "circle" ? b.r : b.h * 0.5;
+      if (isWaterNearWorld(b.x, b.y) || isWaterNearWorld(b.x, b.y + halfH)) {
+        zappedSet.add(b);
+        const dx = b.x - wx;
+        const dy = b.y - wy;
+        const dl = Math.hypot(dx, dy) || 1;
+        world.zapBody(b, b.x, b.y, dx / dl, Math.min(-0.35, dy / dl), power * 0.82);
+        const pts = generateBoltPoints(wx, wy, b.x, b.y, 8, 3);
+        lightningBolts.push({
+          x1: wx, y1: wy, x2: b.x, y2: b.y,
+          pts, forks: [],
+          life: 0.18,
+          maxLife: 0.18,
+          jitterTimer: 0.03,
+          power: power * 0.8,
+          isChain: true,
+        });
+        spawnElectricSparks(b.x, b.y, 7, 90);
+        spawnSteamPuff(b.x, b.y - 4);
+      }
+    }
+  }
+
+  function fireLightningStrike(sx, sy, tx, ty, hitBody, hitWater, power = 1.0, depth = 0, zappedSet = new Set()) {
+    const dist = Math.hypot(tx - sx, ty - sy);
+    const subdivs = dist > 180 ? 5 : dist > 65 ? 4 : 3;
+    const jitter = Math.min(22, Math.max(4, dist * 0.13));
+    const pts = generateBoltPoints(sx, sy, tx, ty, jitter, subdivs);
+
+    const forks = [];
+    if (depth === 0 && pts.length > 4) {
+      const forkCount = dist > 90 ? 3 : 2;
+      for (let f = 0; f < forkCount; f++) {
+        const pi = Math.max(1, Math.min(pts.length - 2, Math.floor((0.25 + Math.random() * 0.55) * pts.length)));
+        const p0 = pts[pi];
+        const baseAng = Math.atan2(ty - sy, tx - sx) + (Math.random() < 0.5 ? 1 : -1) * (0.35 + Math.random() * 0.55);
+        const fLen = Math.min(48, Math.max(12, dist * (0.18 + Math.random() * 0.18)));
+        const fx = Math.max(7, Math.min(world.width - 8, p0.x + Math.cos(baseAng) * fLen));
+        const fy = Math.max(7, Math.min(world.floorY - 1, p0.y + Math.sin(baseAng) * fLen));
+        forks.push(generateBoltPoints(p0.x, p0.y, fx, fy, fLen * 0.18, 2));
+      }
+    }
+
+    lightningBolts.push({
+      x1: sx, y1: sy, x2: tx, y2: ty,
+      pts, forks,
+      life: depth === 0 ? 0.34 : 0.24,
+      maxLife: depth === 0 ? 0.34 : 0.24,
+      jitterTimer: 0.032,
+      power,
+      isChain: depth > 0,
+    });
+
+    if (depth === 0) {
+      Sfx.play("fire_ignite", Math.min(0.85, 0.55 + power * 0.2), 1.85 + Math.random() * 0.25);
+      Sfx.play("fire_rumble", Math.min(0.65, 0.38 + power * 0.18), 1.48 + Math.random() * 0.16);
+      Sfx.play("iron", 0.28, 2.05);
+      world.shakeTimer = Math.max(world.shakeTimer, 0.13);
+      world.shakeIntensity = Math.max(world.shakeIntensity, 2.8 * power);
+    }
+
+    spawnElectricSparks(tx, ty, depth === 0 ? Math.round(12 + power * 6) : 7, 110 + power * 35);
+    spawnElectricSparks(sx, sy, depth === 0 ? 5 : 2, 65);
+
+    const dx = tx - sx;
+    const dy = ty - sy;
+    const dl = Math.hypot(dx, dy) || 1;
+    const ux = dx / dl;
+    const uy = dy / dl;
+
+    if (hitBody && !hitBody.dead && !zappedSet.has(hitBody)) {
+      zappedSet.add(hitBody);
+      world.zapBody(hitBody, tx, ty, ux, uy, power);
+
+      // Conductive Iron blocks chain lightning to up to 3 nearby objects!
+      if (hitBody.type === "iron" && depth < 2) {
+        let chained = 0;
+        const candidates = [];
+        for (const other of world.bodies) {
+          if (other.dead || zappedSet.has(other)) continue;
+          const cp = closestPointOnBody(other, hitBody.x, hitBody.y);
+          if (cp.dist <= 125) candidates.push({ body: other, hitX: cp.x, hitY: cp.y, dist: cp.dist });
+        }
+        candidates.sort((a, b) => a.dist - b.dist);
+        for (const c of candidates) {
+          if (chained >= 3) break;
+          fireLightningStrike(hitBody.x, hitBody.y, c.hitX, c.hitY, c.body, false, power * 0.78, depth + 1, zappedSet);
+          chained++;
+        }
+      }
+
+      const halfH = hitBody.shape === "circle" ? hitBody.r : hitBody.h * 0.5;
+      if (depth === 0 && (isWaterNearWorld(hitBody.x, hitBody.y) || isWaterNearWorld(hitBody.x, hitBody.y + halfH))) {
+        electrifyWaterAt(tx, ty, power * 0.85, zappedSet);
+      }
+    } else if (hitWater && depth === 0) {
+      electrifyWaterAt(tx, ty, power, zappedSet);
+      for (let k = 0; k < 4; k++) spawnSteamPuff(tx + (Math.random() - 0.5) * 10, ty - 2);
+    }
+  }
+
+  function updateLightningSystem(dt) {
+    if (lightningSfxCooldown > 0) lightningSfxCooldown = Math.max(0, lightningSfxCooldown - dt);
+
+    for (let i = lightningBolts.length - 1; i >= 0; i--) {
+      const bolt = lightningBolts[i];
+      bolt.life -= dt;
+      if (bolt.life <= 0) {
+        lightningBolts.splice(i, 1);
+        continue;
+      }
+      bolt.jitterTimer -= dt;
+      if (bolt.jitterTimer <= 0) {
+        bolt.jitterTimer = 0.032;
+        const amp = Math.max(1.5, Math.min(7, Math.hypot(bolt.x2 - bolt.x1, bolt.y2 - bolt.y1) * 0.04));
+        for (let k = 1; k < bolt.pts.length - 1; k++) {
+          bolt.pts[k].x += (Math.random() - 0.5) * amp;
+          bolt.pts[k].y += (Math.random() - 0.5) * amp;
+        }
+      }
+    }
+
+    if (world) {
+      for (const b of world.bodies) {
+        if (b.shockTimer > 0 && Math.random() < dt * 28) {
+          const rx = b.shape === "circle" ? b.r : b.w * 0.5;
+          const ry = b.shape === "circle" ? b.r : b.h * 0.5;
+          spawnElectricSparks(b.x + (Math.random() - 0.5) * rx * 1.8, b.y + (Math.random() - 0.5) * ry * 1.8, 1, 55);
+        }
+      }
+    }
+
+    if (activeTool !== "lightning") {
+      lightningAim = null;
+      return;
+    }
+
+    if (pointer.inside) {
+      const charging = !!(lightningAim && lightningAim.active);
+      lightningSparkAccum += dt * (charging ? 56 : 22);
+      while (lightningSparkAccum >= 1) {
+        lightningSparkAccum -= 1;
+        const originX = charging && lightningAim.aiming ? lightningAim.startX : pointer.x;
+        const originY = charging && lightningAim.aiming ? lightningAim.startY : pointer.y;
+        spawnElectricSparks(originX, originY, 1, charging ? 85 : 52);
+        if (charging && lightningAim.aiming && Math.random() < 0.45) {
+          spawnElectricSparks(pointer.x, pointer.y, 1, 45);
+        }
+      }
+    }
+
+    if (lightningAim && lightningAim.active) {
+      lightningAim.holdTime += dt;
+      const dx = pointer.x - lightningAim.startX;
+      const dy = pointer.y - lightningAim.startY;
+      const dragDist = Math.hypot(dx, dy);
+
+      if (dragDist >= 8) {
+        lightningAim.aiming = true;
+        lightningAim.dirX = dx / dragDist;
+        lightningAim.dirY = dy / dragDist;
+        const hit = raycastLightning(lightningAim.startX, lightningAim.startY, lightningAim.dirX, lightningAim.dirY);
+        lightningAim.targetX = hit.hitX;
+        lightningAim.targetY = hit.hitY;
+        lightningAim.targetBody = hit.body;
+        lightningAim.targetWater = hit.hitWater;
+      } else if (!lightningAim.aiming) {
+        const closest = findClosestBody(lightningAim.startX, lightningAim.startY);
+        if (closest) {
+          lightningAim.targetX = closest.hitX;
+          lightningAim.targetY = closest.hitY;
+          lightningAim.targetBody = closest.body;
+          lightningAim.targetWater = false;
+        } else {
+          lightningAim.targetBody = null;
+        }
+      }
+
+      if (lightningAim.holdTime > 0.14 && lightningSfxCooldown <= 0) {
+        Sfx.play("shard", 0.14, 1.85 + Math.random() * 0.35);
+        lightningSfxCooldown = 0.11;
+      }
+    }
+  }
+
+  function renderLightning() {
+    if (!world) return;
+
+    for (const bolt of lightningBolts) {
+      const frac = Math.max(0, Math.min(1, bolt.life / bolt.maxLife));
+      const outerCol = frac > 0.45 ? "#48d8ff" : "#2876e8";
+      const coreCol = frac > 0.55 ? "#ffffff" : frac > 0.25 ? "#a8f4ff" : "#56b8ff";
+
+      ctx.save();
+      ctx.globalAlpha = Math.min(1, frac * 1.45);
+      for (let i = 0; i < bolt.pts.length - 1; i++) {
+        const a = bolt.pts[i];
+        const b = bolt.pts[i + 1];
+        if (!bolt.isChain && frac > 0.32) {
+          drawPixelLine(a.x - 1, a.y, b.x - 1, b.y, outerCol);
+          drawPixelLine(a.x + 1, a.y, b.x + 1, b.y, outerCol);
+          drawPixelLine(a.x, a.y - 1, b.x, b.y - 1, outerCol);
+          drawPixelLine(a.x, a.y + 1, b.x, b.y + 1, outerCol);
+        } else {
+          drawPixelLine(a.x, a.y + 1, b.x, b.y + 1, outerCol);
+        }
+      }
+      for (const fork of bolt.forks) {
+        for (let i = 0; i < fork.length - 1; i++) {
+          drawPixelLine(fork[i].x, fork[i].y, fork[i + 1].x, fork[i + 1].y, outerCol);
+          if (frac > 0.5) drawPixelLine(fork[i].x, fork[i].y, fork[i + 1].x, fork[i + 1].y, "#d8fbff");
+        }
+      }
+      for (let i = 0; i < bolt.pts.length - 1; i++) {
+        drawPixelLine(bolt.pts[i].x, bolt.pts[i].y, bolt.pts[i + 1].x, bolt.pts[i + 1].y, coreCol);
+      }
+      if (frac > 0.4) {
+        const ix = Math.round(bolt.x2);
+        const iy = Math.round(bolt.y2);
+        ctx.fillStyle = "#56e8ff";
+        ctx.fillRect(ix - 3, iy, 7, 1);
+        ctx.fillRect(ix, iy - 3, 1, 7);
+        ctx.fillStyle = "#ffffff";
+        ctx.fillRect(ix - 1, iy - 1, 3, 3);
+      }
+      ctx.restore();
+    }
+
+    for (const b of world.bodies) {
+      if (b.dead || !b.shockTimer || b.shockTimer <= 0) continue;
+      const rx = b.shape === "circle" ? b.r : b.w * 0.5;
+      const ry = b.shape === "circle" ? b.r : b.h * 0.5;
+      const a1 = Math.random() * Math.PI * 2;
+      const a2 = a1 + 1.4 + Math.random() * 1.8;
+      const x1 = b.x + Math.cos(a1) * rx * 0.9;
+      const y1 = b.y + Math.sin(a1) * ry * 0.9;
+      const x2 = b.x + Math.cos(a2) * rx * 0.9;
+      const y2 = b.y + Math.sin(a2) * ry * 0.9;
+      const pts = generateBoltPoints(x1, y1, x2, y2, 4.5, 2);
+      for (let i = 0; i < pts.length - 1; i++) {
+        drawPixelLine(pts[i].x, pts[i].y, pts[i + 1].x, pts[i + 1].y, "#74ecff");
+      }
+    }
+
+    if (activeTool === "lightning" && pointer.inside) {
+      const charging = !!(lightningAim && lightningAim.active);
+      const ox = charging ? lightningAim.startX : pointer.x;
+      const oy = charging ? lightningAim.startY : pointer.y;
+      const ix = Math.round(ox);
+      const iy = Math.round(oy);
+
+      const arcCount = charging ? 4 : 3;
+      const arcLen = charging ? 11 + Math.min(7, lightningAim.holdTime * 12) : 8;
+      for (let k = 0; k < arcCount; k++) {
+        const ang = (k / arcCount) * Math.PI * 2 + auraClock * 9 + (Math.random() - 0.5) * 1.1;
+        const len = 4 + Math.random() * arcLen;
+        const ex = ox + Math.cos(ang) * len;
+        const ey = oy + Math.sin(ang) * len;
+        const mx = (ox + ex) * 0.5 + (Math.random() - 0.5) * 5;
+        const my = (oy + ey) * 0.5 + (Math.random() - 0.5) * 5;
+        drawPixelLine(ox, oy, mx, my, "#54e4ff");
+        drawPixelLine(mx, my, ex, ey, k === 0 ? "#ffffff" : "#8cf4ff");
+      }
+
+      ctx.fillStyle = "#54e4ff";
+      ctx.fillRect(ix - 2, iy, 5, 1);
+      ctx.fillRect(ix, iy - 2, 1, 5);
+      ctx.fillStyle = "#ffffff";
+      ctx.fillRect(ix - 1, iy - 1, 3, 3);
+
+      if (charging && lightningAim.aiming) {
+        const tx = lightningAim.targetX;
+        const ty = lightningAim.targetY;
+        const previewPts = generateBoltPoints(ox, oy, tx, ty, 3.2, 3);
+        ctx.save();
+        ctx.globalAlpha = 0.58;
+        for (let i = 0; i < previewPts.length - 1; i++) {
+          drawPixelLine(previewPts[i].x, previewPts[i].y, previewPts[i + 1].x, previewPts[i + 1].y, "#54e4ff");
+        }
+        ctx.globalAlpha = 0.92;
+        const ang = Math.atan2(lightningAim.dirY, lightningAim.dirX);
+        const ax = pointer.x;
+        const ay = pointer.y;
+        drawPixelLine(ox, oy, ax, ay, "#d8fbff");
+        drawPixelLine(ax, ay, ax - Math.cos(ang - 0.55) * 7, ay - Math.sin(ang - 0.55) * 7, "#ffe868");
+        drawPixelLine(ax, ay, ax - Math.cos(ang + 0.55) * 7, ay - Math.sin(ang + 0.55) * 7, "#ffe868");
+
+        const rtx = Math.round(tx);
+        const rty = Math.round(ty);
+        ctx.fillStyle = "#ffe868";
+        ctx.fillRect(rtx - 4, rty - 4, 3, 1);
+        ctx.fillRect(rtx - 4, rty - 4, 1, 3);
+        ctx.fillRect(rtx + 2, rty - 4, 3, 1);
+        ctx.fillRect(rtx + 4, rty - 4, 1, 3);
+        ctx.fillRect(rtx - 4, rty + 4, 3, 1);
+        ctx.fillRect(rtx - 4, rty + 2, 1, 3);
+        ctx.fillRect(rtx + 2, rty + 4, 3, 1);
+        ctx.fillRect(rtx + 4, rty + 2, 1, 3);
+        ctx.restore();
+      } else {
+        const closest = findClosestBody(pointer.x, pointer.y);
+        if (closest && closest.body) {
+          const b = closest.body;
+          const hw = Math.round((b.shape === "circle" ? b.r : b.w * 0.5) + 3);
+          const hh = Math.round((b.shape === "circle" ? b.r : b.h * 0.5) + 3);
+          const bx = Math.round(b.x);
+          const by = Math.round(b.y);
+          ctx.save();
+          ctx.globalAlpha = charging ? 0.90 : 0.42;
+          ctx.fillStyle = charging ? "#ffe868" : "#56e4ff";
+          ctx.fillRect(bx - hw, by - hh, 4, 1);
+          ctx.fillRect(bx - hw, by - hh, 1, 4);
+          ctx.fillRect(bx + hw - 3, by - hh, 4, 1);
+          ctx.fillRect(bx + hw, by - hh, 1, 4);
+          ctx.fillRect(bx - hw, by + hh, 4, 1);
+          ctx.fillRect(bx - hw, by + hh - 3, 1, 4);
+          ctx.fillRect(bx + hw - 3, by + hh, 4, 1);
+          ctx.fillRect(bx + hw, by + hh - 3, 1, 4);
+          ctx.restore();
+        }
+      }
+    }
+  }
+
   function getLampPos() {
     return {
       x: Math.round(world.width * 0.5),
@@ -2028,6 +2625,41 @@
         radius: (boosted ? 128 : 92) * flicker,
         strength: (boosted ? 1.50 : 1.12) * flicker,
       });
+    } else if (activeTool === "lightning" && pointer.inside) {
+      const charging = !!(lightningAim && lightningAim.active);
+      const flicker = 1 + Math.sin(auraClock * 38) * 0.14;
+      lights.push({
+        kind: "electric",
+        x: charging ? lightningAim.startX : pointer.x,
+        y: charging ? lightningAim.startY : pointer.y,
+        z: 34,
+        radius: (charging ? 74 : 46) * flicker,
+        strength: (charging ? 1.05 : 0.62) * flicker,
+      });
+    }
+
+    for (const bolt of lightningBolts) {
+      const fade = Math.max(0, bolt.life / bolt.maxLife);
+      const midX = (bolt.x1 + bolt.x2) * 0.5;
+      const midY = (bolt.y1 + bolt.y2) * 0.5;
+      lights.push({
+        kind: "electric",
+        x: bolt.x2,
+        y: bolt.y2,
+        z: 42,
+        radius: (bolt.isChain ? 78 : 138) * (0.55 + 0.45 * fade),
+        strength: (bolt.isChain ? 1.05 : 1.65) * fade,
+      });
+      if (!bolt.isChain) {
+        lights.push({
+          kind: "electric",
+          x: midX,
+          y: midY,
+          z: 48,
+          radius: 112 * (0.55 + 0.45 * fade),
+          strength: 1.15 * fade,
+        });
+      }
     }
 
     for (let i = 0; i < heatLightsCache.length; i++) {
@@ -2084,6 +2716,7 @@
 
     lightBuf.fill(0);
     warmBuf.fill(0);
+    if (coolBuf) coolBuf.fill(0);
     lampGlowBuf.fill(0);
 
     for (const l of lights) {
@@ -2149,9 +2782,15 @@
             const nextLit = lightBuf[idx] + litAdd;
             lightBuf[idx] = nextLit > 255 ? 255 : nextLit;
 
-            const warmAdd = Math.floor(fall * 230);
-            const nextWarm = warmBuf[idx] + warmAdd;
-            warmBuf[idx] = nextWarm > 255 ? 255 : nextWarm;
+            if (l.kind === "electric" && coolBuf) {
+              const coolAdd = Math.floor(fall * 240);
+              const nextCool = coolBuf[idx] + coolAdd;
+              coolBuf[idx] = nextCool > 255 ? 255 : nextCool;
+            } else {
+              const warmAdd = Math.floor(fall * 230);
+              const nextWarm = warmBuf[idx] + warmAdd;
+              warmBuf[idx] = nextWarm > 255 ? 255 : nextWarm;
+            }
           }
         }
       }
@@ -2170,7 +2809,23 @@
 
         const lit = lightBuf[idx] / 255.0;
         const warm = warmBuf[idx] / 255.0;
+        const cool = coolBuf ? coolBuf[idx] / 255.0 : 0;
         const cone = lampGlowBuf[idx] / 255.0;
+
+        if (cool > 0.06 && cool >= warm) {
+          const cScaled = cool * 3.5;
+          const cStep = Math.floor(cScaled) + (cScaled - Math.floor(cScaled) > bayer ? 1 : 0);
+          if (cStep >= 3) {
+            data[pOff] = 178; data[pOff + 1] = 244; data[pOff + 2] = 255; data[pOff + 3] = 86;
+            continue;
+          } else if (cStep === 2) {
+            data[pOff] = 72; data[pOff + 1] = 204; data[pOff + 2] = 255; data[pOff + 3] = 56;
+            continue;
+          } else if (cStep === 1) {
+            data[pOff] = 38; data[pOff + 1] = 132; data[pOff + 2] = 242; data[pOff + 3] = 34;
+            continue;
+          }
+        }
 
         if (warm > 0.06) {
           const wScaled = warm * 3.5;
@@ -2279,6 +2934,8 @@
     dragState = null;
     rampDraft = null;
     fireBolts.length = 0;
+    lightningBolts.length = 0;
+    lightningAim = null;
     if (waterMass) waterMass.fill(0);
     if (waterVx) waterVx.fill(0);
     if (waterFall) waterFall.fill(0);
@@ -2442,7 +3099,7 @@
 
   function renderParticles(emissiveOnly) {
     for (const p of world.particles) {
-      const isEmissive = p.kind === "fire_spark";
+      const isEmissive = p.kind === "fire_spark" || p.kind === "electric_spark";
       if (isEmissive !== emissiveOnly) continue;
 
       const fadeWindow = p.kind === "shard" ? 0.9 : 0.22;
@@ -2457,6 +3114,13 @@
       } else if (p.kind === "fire_spark") {
         const t = 1 - p.life / p.maxLife;
         const col = t < 0.28 ? "#fff8ce" : t < 0.58 ? "#ffc62e" : t < 0.82 ? "#f4661c" : "#c42430";
+        const ix = Math.round(p.x);
+        const iy = Math.round(p.y);
+        ctx.fillStyle = col;
+        ctx.fillRect(ix, iy, p.size, p.size);
+      } else if (p.kind === "electric_spark") {
+        const t = 1 - p.life / p.maxLife;
+        const col = t < 0.30 ? "#ffffff" : t < 0.62 ? "#74ecff" : t < 0.85 ? "#ffe868" : "#2c84f0";
         const ix = Math.round(p.x);
         const iy = Math.round(p.y);
         ctx.fillStyle = col;
@@ -2603,6 +3267,7 @@
     renderOverheadLamp();
     renderSimulatedFireHeatMap();
     renderParticles(true);
+    renderLightning();
     renderDragTether();
     renderRampDraft();
     renderPlacePreview(lights);
@@ -2762,6 +3427,25 @@
       return;
     }
 
+    if (activeTool === "lightning") {
+      lightningAim = {
+        active: true,
+        startX: x,
+        startY: y,
+        holdTime: 0,
+        aiming: false,
+        dirX: 0,
+        dirY: 1,
+        targetX: x,
+        targetY: y,
+        targetBody: null,
+        targetWater: false,
+      };
+      spawnElectricSparks(x, y, 6, 75);
+      Sfx.play("shard", 0.16, 2.02);
+      return;
+    }
+
     // Click -> spawn right at the hovered preview spot & immediately grab/drag/fling!
     if (PLACEABLE_TOOLS.has(activeTool)) {
       const extra = activeTool === "ball" ? { color: ballColor === "random" ? nextBallColor : ballColor } : {};
@@ -2798,6 +3482,24 @@
 
   function endPointer() {
     pointer.down = false;
+    if (lightningAim && lightningAim.active) {
+      const aim = lightningAim;
+      lightningAim = null;
+      const power = Math.min(1.65, 1.0 + aim.holdTime * 0.72);
+      if (aim.aiming) {
+        const hit = raycastLightning(aim.startX, aim.startY, aim.dirX, aim.dirY);
+        fireLightningStrike(aim.startX, aim.startY, hit.hitX, hit.hitY, hit.body, hit.hitWater, power, 0);
+      } else {
+        const closest = findClosestBody(aim.startX, aim.startY);
+        if (closest) {
+          fireLightningStrike(aim.startX, aim.startY, closest.hitX, closest.hitY, closest.body, false, power, 0);
+        } else {
+          // Empty room: strike straight down to nearest water or floor!
+          const hit = raycastLightning(aim.startX, aim.startY, 0, 1);
+          fireLightningStrike(aim.startX, aim.startY, hit.hitX, hit.hitY, hit.body, hit.hitWater, power, 0);
+        }
+      }
+    }
     if (dragState) {
       dragState = null;
       canvas.classList.remove("dragging");
@@ -2914,6 +3616,8 @@
     dragState = null;
     rampDraft = null;
     fireBolts.length = 0;
+    lightningBolts.length = 0;
+    lightningAim = null;
     if (waterMass) waterMass.fill(0);
     if (waterVx) waterVx.fill(0);
     if (waterFall) waterFall.fill(0);
@@ -3095,6 +3799,8 @@
     "0": "erase",
     "w": "water",
     "W": "water",
+    "e": "lightning",
+    "E": "lightning",
   };
 
   window.addEventListener("keydown", (e) => {
@@ -3131,12 +3837,40 @@
       const dt = slowMo ? rawDt * 0.28 : rawDt;
       updateFireSystem(dt);
       updateWaterSystem(dt);
+      updateLightningSystem(dt);
       world.step(dt, dragState);
     }
 
     render();
     requestAnimationFrame(loop);
   }
+
+  window.__sandboxDebug = {
+    getWaterMassSum() {
+      if (!waterMass) return 0;
+      let s = 0;
+      for (let i = 0; i < waterMass.length; i++) s += waterMass[i];
+      return s;
+    },
+    getVisibleWaterCells() {
+      if (!waterMass) return 0;
+      let c = 0;
+      for (let i = 0; i < waterMass.length; i++) if (waterMass[i] >= W_RENDER_MIN) c++;
+      return c;
+    },
+    getCanvasSize() {
+      return { w: canvas.width, h: canvas.height };
+    },
+    getActiveTool() {
+      return activeTool;
+    },
+    getBoltCount() {
+      return lightningBolts.length;
+    },
+    getBodies() {
+      return world ? world.bodies.map((b) => ({ type: b.type, x: b.x, y: b.y, hp: b.hp, shockTimer: b.shockTimer, onFire: b.onFire })) : [];
+    },
+  };
 
   Sprites.renderDockIcons();
   window.addEventListener("resize", resizeCanvas);

@@ -1347,6 +1347,9 @@ window.Physics = (() => {
         if (b.springTimer > 0) {
           b.springTimer = Math.max(0, b.springTimer - dt);
         }
+        if (b.shockTimer > 0) {
+          b.shockTimer = Math.max(0, b.shockTimer - dt);
+        }
 
         if (b.type === "firepot" && b.onFire) {
           b.firePhase = (b.firePhase + dt * 14) % 16;
@@ -1452,9 +1455,51 @@ window.Physics = (() => {
               }
             }
           }
+        } else if (p.kind === "electric_spark") {
+          const eDrag = Math.pow(0.86, dt * 60);
+          p.vx = p.vx * eDrag + (Math.random() - 0.5) * 260 * dt;
+          p.vy = p.vy * eDrag + (Math.random() - 0.5) * 260 * dt + world.gravity * 0.14 * dt;
+          p.x += p.vx * dt;
+          p.y += p.vy * dt;
+          if (p.y > world.floorY - 1) { p.y = world.floorY - 1; p.vy = -Math.abs(p.vy) * 0.55; }
+          if (p.x < 7) { p.x = 7; p.vx = Math.abs(p.vx) * 0.55; }
+          if (p.x > world.width - 7) { p.x = world.width - 7; p.vx = -Math.abs(p.vx) * 0.55; }
         }
       }
       world.particles = world.particles.filter((p) => p.life > 0);
+    }
+
+    function zapBody(b, hitX, hitY, dirX, dirY, power = 1.0) {
+      if (!b || b.dead) return;
+      b.shockTimer = Math.max(b.shockTimer || 0, 0.28 + 0.16 * power);
+
+      if (b.invMass > 0 && !b.pinned) {
+        const kick = (195 + 115 * power) * Math.min(1.25, b.invMass * 1.45);
+        b.vx += dirX * kick;
+        b.vy += dirY * kick - (52 + 28 * power) * Math.min(1.2, b.invMass * 1.4);
+        b.omega += ((hitX - b.x) * dirY - (hitY - b.y) * dirX) * 0.08 * power + (Math.random() - 0.5) * 4.5;
+        if (b.type === "ball") {
+          b.squashX = 1.28;
+          b.squashY = 0.76;
+          b.squashAngle = Math.atan2(dirY, dirX);
+        }
+      }
+
+      if (b.type === "pot" || b.type === "firepot") {
+        damagePot(b, 225 + 135 * power, 280 + 110 * power);
+      } else if (b.type === "crate") {
+        damageCrate(b, 210 + 150 * power, 250 + 90 * power);
+        if (!b.dead) {
+          // Lightning strikes ignite dry wood at the strike point (wet wood resists & puffs steam!)
+          igniteCrateAtWorld(b, hitX, hitY);
+          igniteCrateAtWorld(b, hitX + (Math.random() - 0.5) * 6, hitY + (Math.random() - 0.5) * 6);
+        }
+      } else if (b.type === "spring") {
+        b.springTimer = 0.24;
+        Sfx.play("spring", 0.55, 1.25);
+      } else if (b.type === "iron") {
+        Sfx.play("iron", 0.45, 1.55 + Math.random() * 0.25);
+      }
     }
 
     function findBodyAt(x, y) {
@@ -1471,6 +1516,7 @@ window.Physics = (() => {
     world.setPinned = setPinned;
     world.applyFireImpulse = applyFireImpulse;
     world.igniteCrateAtWorld = igniteCrateAtWorld;
+    world.zapBody = zapBody;
     return world;
   }
 
