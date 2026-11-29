@@ -23,7 +23,6 @@
   const potSwapLabel = document.getElementById("pot-swap-label");
 
   const PIXEL_SCALE = 1.65;
-  const MAX_CANVAS_PIXELS = 500000;
   const FLOOR_HEIGHT = 22;
 
   let world = null;
@@ -292,16 +291,8 @@
 
   function resizeCanvas() {
     const rect = stageWrap.getBoundingClientRect();
-    let rawW = Math.max(460, rect.width / PIXEL_SCALE);
-    let rawH = Math.max(280, rect.height / PIXEL_SCALE);
-    const pix = rawW * rawH;
-    if (pix > MAX_CANVAS_PIXELS) {
-      const s = Math.sqrt(MAX_CANVAS_PIXELS / pix);
-      rawW *= s;
-      rawH *= s;
-    }
-    const w = Math.max(460, Math.floor(rawW / 2) * 2);
-    const h = Math.max(280, Math.floor(rawH / 2) * 2);
+    const w = Math.max(460, Math.floor((rect.width / PIXEL_SCALE) / 2) * 2);
+    const h = Math.max(280, Math.floor((rect.height / PIXEL_SCALE) / 2) * 2);
     if (canvas.width === w && canvas.height === h) return;
     canvas.width = w;
     canvas.height = h;
@@ -376,7 +367,6 @@
   }
 
   function launchFireBolt(x, y, vx, vy, power) {
-    if (fireBolts.length > 52) fireBolts.shift();
     fireBolts.push({
       x,
       y,

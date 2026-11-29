@@ -22,9 +22,9 @@ html, body {
   height: 100%;
 }
 
-/* Left Sidebar */
+/* Left Sidebar (Desktop-first compact crisp layout) */
 #sidebar {
-  width: 264px;
+  width: 226px;
   flex-shrink: 0;
   display: flex;
   flex-direction: column;
@@ -36,24 +36,24 @@ html, body {
 }
 
 .sidebar-header {
-  padding: 12px 12px 10px;
+  padding: 10px 10px 8px;
   background: #1b1521;
   border-bottom: 2px solid #0d0912;
   display: flex;
   flex-direction: column;
-  gap: 8px;
+  gap: 7px;
   flex-shrink: 0;
 }
 
 .brand {
   display: flex;
   align-items: center;
-  gap: 9px;
+  gap: 8px;
 }
 
 .brand-dot {
-  width: 14px;
-  height: 14px;
+  width: 12px;
+  height: 12px;
   background: #f44c54;
   border: 2px solid #2c0e22;
   box-shadow: inset -2px -2px 0 #b82240, inset 2px 2px 0 #ff9a92;
@@ -63,8 +63,8 @@ html, body {
 
 .brand h1 {
   margin: 0;
-  font-size: 18px;
-  letter-spacing: 1.6px;
+  font-size: 16px;
+  letter-spacing: 1.5px;
   color: #ffe8c8;
   text-shadow: 2px 2px 0 #0d0912;
 }
@@ -76,20 +76,20 @@ html, body {
   background: #14101a;
   border: 2px solid #0d0912;
   box-shadow: inset 0 2px 0 #09060d;
-  padding: 6px 10px;
-  font-size: 13px;
+  padding: 4px 8px;
+  font-size: 11px;
 }
 
 .stat-label {
   color: #a896b8;
   font-weight: 700;
-  letter-spacing: 0.9px;
+  letter-spacing: 0.8px;
 }
 
 .stat-val {
   color: #ffbe2e;
   font-weight: 900;
-  font-size: 16px;
+  font-size: 14px;
 }
 
 /* Scrollable Middle Area */
@@ -98,16 +98,16 @@ html, body {
   min-height: 0;
   overflow-y: auto;
   overflow-x: hidden;
-  padding: 10px 12px 12px;
+  padding: 8px 10px 10px;
   display: flex;
   flex-direction: column;
-  gap: 13px;
+  gap: 10px;
   scrollbar-width: thin;
   scrollbar-color: #554466 #17121d;
 }
 
 #sidebar-scroll::-webkit-scrollbar {
-  width: 8px;
+  width: 7px;
 }
 
 #sidebar-scroll::-webkit-scrollbar-track {
@@ -122,28 +122,28 @@ html, body {
 .sidebar-section {
   display: flex;
   flex-direction: column;
-  gap: 7px;
+  gap: 6px;
 }
 
 .section-title {
-  font-size: 12px;
+  font-size: 10px;
   font-weight: 900;
-  letter-spacing: 1.5px;
+  letter-spacing: 1.4px;
   color: #b7a4c9;
   border-bottom: 2px solid #30253b;
-  padding-bottom: 4px;
+  padding-bottom: 3px;
 }
 
 .tool-grid {
   display: grid;
   grid-template-columns: repeat(2, minmax(0, 1fr));
-  gap: 7px;
+  gap: 6px;
 }
 
 .setting-grid {
   display: grid;
   grid-template-columns: repeat(2, minmax(0, 1fr));
-  gap: 6px;
+  gap: 5px;
 }
 
 .span-2 {
@@ -154,20 +154,20 @@ html, body {
 .save-list {
   display: flex;
   flex-direction: column;
-  gap: 6px;
+  gap: 5px;
 }
 
 .save-row {
   display: flex;
   align-items: stretch;
-  gap: 5px;
+  gap: 4px;
 }
 
 .save-load-btn {
   flex: 1;
   min-width: 0;
   text-align: left;
-  padding: 7px 8px;
+  padding: 5px 7px;
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
@@ -184,17 +184,17 @@ html, body {
 }
 
 .save-act-btn {
-  width: 50px;
+  width: 44px;
   flex-shrink: 0;
-  padding: 6px 4px;
-  font-size: 11px;
+  padding: 5px 3px;
+  font-size: 10px;
 }
 
 .save-del-btn {
-  width: 26px;
+  width: 23px;
   flex-shrink: 0;
-  padding: 6px 2px;
-  font-size: 14px;
+  padding: 5px 2px;
+  font-size: 12px;
   line-height: 1;
 }
 
@@ -204,11 +204,11 @@ html, body {
   color: #f4ead8;
   border: 2px solid #0d0912;
   box-shadow: inset 0 2px 0 #524260, inset 0 -2px 0 #231b2b;
-  padding: 7px 6px;
+  padding: 5px 5px;
   font-family: inherit;
-  font-size: 12px;
+  font-size: 11px;
   font-weight: 700;
-  letter-spacing: 0.4px;
+  letter-spacing: 0.3px;
   cursor: pointer;
   transition: transform 0.05s;
   text-align: center;
@@ -240,15 +240,15 @@ html, body {
   flex-direction: column;
   align-items: center;
   justify-content: center;
-  gap: 4px;
-  min-height: 68px;
-  padding: 7px 5px 6px;
+  gap: 3px;
+  min-height: 58px;
+  padding: 6px 4px 5px;
   background: #30263a;
   color: #ede0ce;
   border: 2px solid #0d0912;
   box-shadow: inset 0 2px 0 #4a3c58, inset 0 -2px 0 #1c1523;
   font-family: inherit;
-  font-size: 12px;
+  font-size: 11px;
   font-weight: 700;
   cursor: pointer;
 }
@@ -271,9 +271,9 @@ html, body {
 
 kbd {
   display: inline-block;
-  padding: 1px 5px;
+  padding: 0 4px;
   font-family: inherit;
-  font-size: 10px;
+  font-size: 9px;
   font-weight: 700;
   background: #2f2538;
   border: 1px solid #594769;
@@ -282,11 +282,11 @@ kbd {
 
 .tool-btn kbd {
   position: absolute;
-  top: 3px;
-  right: 3px;
-  font-size: 11px;
-  padding: 0 4px;
-  opacity: 0.9;
+  top: 2px;
+  right: 2px;
+  font-size: 9px;
+  padding: 0 3px;
+  opacity: 0.88;
 }
 
 .tool-btn.active kbd {
@@ -296,8 +296,8 @@ kbd {
 }
 
 .tool-icon {
-  width: 34px;
-  height: 34px;
+  width: 28px;
+  height: 28px;
   image-rendering: pixelated;
   image-rendering: crisp-edges;
 }
@@ -305,10 +305,10 @@ kbd {
 /* Pot / Fire Pot Corner Next-Variant Preview Sprite */
 .swap-corner-icon {
   position: absolute;
-  top: 3px;
-  left: 3px;
-  width: 22px;
-  height: 22px;
+  top: 2px;
+  left: 2px;
+  width: 18px;
+  height: 18px;
   background: rgba(18, 13, 24, 0.86);
   border: 1px solid #6b567e;
   padding: 1px;
@@ -324,22 +324,22 @@ kbd {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 6px;
-  padding: 7px 9px;
+  gap: 5px;
+  padding: 5px 7px;
   background: #17121d;
   border: 2px solid #0d0912;
 }
 
 .swatch-label {
-  font-size: 11px;
+  font-size: 10px;
   font-weight: 700;
   color: #a896b8;
-  letter-spacing: 0.9px;
+  letter-spacing: 0.8px;
 }
 
 .swatch {
-  width: 24px;
-  height: 24px;
+  width: 21px;
+  height: 21px;
   background: var(--c);
   border: 2px solid #0d0912;
   cursor: pointer;
@@ -355,13 +355,13 @@ kbd {
 /* Pinned Bottom Area (Grab & Erase never scroll!) */
 #sidebar-pinned {
   flex-shrink: 0;
-  padding: 10px 12px 12px;
+  padding: 8px 10px 10px;
   background: #1b1521;
   border-top: 3px solid #0d0912;
   box-shadow: inset 0 2px 0 #35293d;
   display: grid;
   grid-template-columns: repeat(2, minmax(0, 1fr));
-  gap: 7px;
+  gap: 6px;
 }
 
 /* Stage Canvas */

@@ -15,39 +15,6 @@ window.Physics = (() => {
     return maxVol * Math.pow(t, 1.85);
   }
 
-  // Structural 7-plank map for 28x28 wooden crates so crates fall apart piece by piece!
-  //   0 = top rim plank, 1 = bottom rim plank, 2 = left rim plank, 3 = right rim plank
-  //   4 = upper inner slats, 5 = center diagonal brace & mid slats, 6 = lower inner slats
-  const CRATE_PLANK_MAP = new Uint8Array(28 * 28);
-  const CRATE_PLANK_CENTERS = [
-    { x: 14, y: 2.5, outer: true },
-    { x: 14, y: 25.5, outer: true },
-    { x: 2.5, y: 14, outer: true },
-    { x: 25.5, y: 14, outer: true },
-    { x: 11, y: 8.5, outer: false },
-    { x: 14, y: 14, outer: false },
-    { x: 17, y: 19.5, outer: false },
-  ];
-  const CRATE_PLANK_COUNTS = new Uint16Array(7);
-  (() => {
-    for (let y = 0; y < 28; y++) {
-      for (let x = 0; x < 28; x++) {
-        const jagX = Math.round(Math.sin(y * 0.85) * 0.7);
-        const jagY = Math.round(Math.sin(x * 0.85) * 0.7);
-        let p;
-        if (y <= 4 + (x > 4 && x < 23 ? jagY : 0)) p = 0;
-        else if (y >= 23 + (x > 4 && x < 23 ? jagY : 0)) p = 1;
-        else if (x <= 4 + jagX) p = 2;
-        else if (x >= 23 + jagX) p = 3;
-        else if (Math.abs((x - 14) - (y - 14)) <= 3 + (jagX & 1)) p = 5;
-        else if (y + jagY < 14) p = 4;
-        else p = 6;
-        CRATE_PLANK_MAP[y * 28 + x] = p;
-        CRATE_PLANK_COUNTS[p]++;
-      }
-    }
-  })();
-
   function initCrateWoodMap(body) {
     const s = 28;
     const state = new Uint8Array(s * s); // 0=wood, 1=burning, 2=charred grey, 3=broken/missing!
@@ -81,8 +48,6 @@ window.Physics = (() => {
     body.burningCount = 0;
     body.charredCount = 0;
     body.missingCount = 0;
-    body.brokenPlanks = new Uint8Array(7);
-    body.intactPlanks = 7;
     body.woodVersion = 1;
     body.burnCentroidX = 0;
     body.burnCentroidY = 0;
@@ -440,22 +405,9 @@ window.Physics = (() => {
       onSteam: null,         // Callback (x, y) -> emit steam puff!
     };
 
-    const MAX_SHARD_PARTICLES = 150;
-    let activeShardCount = 0;
-
+    // Unlimited broken shards/parts (NEVER capped or deleted early!)
     function pushShardParticle(p) {
-      if (activeShardCount >= MAX_SHARD_PARTICLES) {
-        // Softly trim oldest shard so breaking 50 objects at once never lags
-        for (let i = 0; i < world.particles.length; i++) {
-          if (world.particles[i].kind === "shard") {
-            world.particles.splice(i, 1);
-            activeShardCount--;
-            break;
-          }
-        }
-      }
       world.particles.push(p);
-      activeShardCount++;
     }
 
     function wakeBody(b) {
@@ -619,7 +571,7 @@ window.Physics = (() => {
       const rx = pc.ox * c - pc.oy * sn;
       const ry = pc.ox * sn + pc.oy * c;
       const mom = computeBreakMomentum(crate, rx, ry, 0, 0, false);
-      const maxLife = 2.4 + Math.random() * 0.9;
+      const maxLife = 4.2 + Math.random() * 1.4;
 
       pushShardParticle({
         kind: "shard",
@@ -636,72 +588,92 @@ window.Physics = (() => {
         life: maxLife,
         maxLife,
         bounces: 0,
+        settled: false,
       });
       return true;
     }
 
-    // Pick the intact structural plank closest to an impact point (prefers outer rim planks first!)
-    function pickClosestIntactPlank(crate, worldX, worldY) {
-      if (!crate.brokenPlanks) return -1;
+    // Break a natural jagged wooden chunk right off the struck edge/corner of a crate!
+    function detachImpactWoodChunk(crate, worldX, worldY, hitNx = 0, hitNy = 0, isWallHit = false) {
+      const s = crate.woodSize;
+      const st = crate.woodState;
+      if (!st) return false;
+
       const dx = (worldX !== undefined ? worldX : crate.x) - crate.x;
       const dy = (worldY !== undefined ? worldY : crate.y) - crate.y;
       const c = Math.cos(-crate.angle);
       const sn = Math.sin(-crate.angle);
-      const lx = dx * c - dy * sn + 14;
-      const ly = dx * sn + dy * c + 14;
+      const targetX = Math.max(0, Math.min(s - 1, Math.round(dx * c - dy * sn + 14)));
+      const targetY = Math.max(0, Math.min(s - 1, Math.round(dx * sn + dy * c + 14)));
 
-      let bestOuter = -1, bestOuterD = Infinity;
-      let bestAny = -1, bestAnyD = Infinity;
-      for (let p = 0; p < 7; p++) {
-        if (crate.brokenPlanks[p]) continue;
-        const ctr = CRATE_PLANK_CENTERS[p];
-        const d = Math.hypot(lx - ctr.x, ly - ctr.y) + Math.random() * 2.5;
-        if (ctr.outer && d < bestOuterD) { bestOuterD = d; bestOuter = p; }
-        if (d < bestAnyD) { bestAnyD = d; bestAny = p; }
-      }
-      // Prefer snapping outer rim planks first if within reasonable reach of impact
-      if (bestOuter >= 0 && bestOuterD <= bestAnyD + 11) return bestOuter;
-      return bestAny;
-    }
-
-    // Break ONE real wooden plank/panel piece cleanly off a crate carrying full pre-impact momentum!
-    function detachCratePlank(crate, plankId, hitNx = 0, hitNy = 0, isWallHit = false, burstScale = 1.0) {
-      if (crate.dead || !crate.woodState || !crate.brokenPlanks || plankId < 0 || plankId > 6) return false;
-      if (crate.brokenPlanks[plankId]) return false;
-      crate.brokenPlanks[plankId] = 1;
-      crate.intactPlanks = Math.max(0, (crate.intactPlanks || 7) - 1);
-
-      const s = crate.woodSize;
-      const st = crate.woodState;
-      const coords = [];
+      // Find nearest intact exposed edge pixel to the strike point
+      let seedX = -1, seedY = -1, bestD2 = Infinity;
       for (let y = 0; y < s; y++) {
         const ro = y * s;
         for (let x = 0; x < s; x++) {
           const idx = ro + x;
-          if (CRATE_PLANK_MAP[idx] !== plankId) continue;
-          const v = st[idx];
-          if (v === 3) continue;
-          coords.push({ x, y, state: v });
-          if (v === 1) crate.burningCount = Math.max(0, crate.burningCount - 1);
-          else if (v === 2) crate.charredCount = Math.max(0, crate.charredCount - 1);
-          st[idx] = 3;
-          crate.missingCount++;
+          if (st[idx] === 3) continue;
+          const onEdge =
+            x === 0 || y === 0 || x === s - 1 || y === s - 1 ||
+            st[idx - 1] === 3 || st[idx + 1] === 3 ||
+            st[idx - s] === 3 || st[idx + s] === 3;
+          if (!onEdge) continue;
+          const d2 = (x - targetX) * (x - targetX) + (y - targetY) * (y - targetY);
+          if (d2 < bestD2) {
+            bestD2 = d2;
+            seedX = x;
+            seedY = y;
+          }
         }
       }
-      crate.woodVersion = (crate.woodVersion || 0) + 1;
-      if (coords.length < 4) return false;
+      if (seedX < 0) return false;
 
-      const pc = Sprites.buildDetachedWoodChunk(coords);
+      const targetSize = 18 + Math.floor(Math.random() * 18); // Natural jagged 18..35 px wood chunk!
+      const visited = new Uint8Array(s * s);
+      const queue = [[seedX, seedY]];
+      const picked = [];
+      visited[seedY * s + seedX] = 1;
+
+      while (queue.length > 0 && picked.length < targetSize) {
+        const qi = Math.floor(Math.random() * queue.length);
+        const [cx, cy] = queue.splice(qi, 1)[0];
+        const idx = cy * s + cx;
+        const v = st[idx];
+        if (v === 3) continue;
+        picked.push({ x: cx, y: cy, state: v });
+
+        for (const [ox, oy] of [[1, 0], [-1, 0], [0, 1], [0, -1]]) {
+          const nx = cx + ox, ny = cy + oy;
+          if (nx < 0 || nx >= s || ny < 0 || ny >= s) continue;
+          const nIdx = ny * s + nx;
+          if (!visited[nIdx] && st[nIdx] !== 3) {
+            visited[nIdx] = 1;
+            queue.push([nx, ny]);
+          }
+        }
+      }
+      if (picked.length < 6) return false;
+
+      for (const pt of picked) {
+        const idx = pt.y * s + pt.x;
+        if (st[idx] === 1) crate.burningCount = Math.max(0, crate.burningCount - 1);
+        else if (st[idx] === 2) crate.charredCount = Math.max(0, crate.charredCount - 1);
+        st[idx] = 3;
+        crate.missingCount++;
+      }
+      crate.woodVersion = (crate.woodVersion || 0) + 1;
+
+      const pc = Sprites.buildDetachedWoodChunk(picked);
       if (!pc) return false;
 
-      const c = Math.cos(crate.angle);
-      const sn = Math.sin(crate.angle);
-      const rx = pc.ox * c - pc.oy * sn;
-      const ry = pc.ox * sn + pc.oy * c;
+      const rc = Math.cos(crate.angle);
+      const rs = Math.sin(crate.angle);
+      const rx = pc.ox * rc - pc.oy * rs;
+      const ry = pc.ox * rs + pc.oy * rc;
       const dist = Math.hypot(rx, ry) || 1;
       const mom = computeBreakMomentum(crate, rx, ry, hitNx, hitNy, isWallHit);
-      const burst = (24 + Math.random() * 44) * burstScale;
-      const maxLife = 3.0 + Math.random() * 1.1;
+      const burst = 26 + Math.random() * 46;
+      const maxLife = 4.4 + Math.random() * 1.4;
 
       pushShardParticle({
         kind: "shard",
@@ -710,146 +682,97 @@ window.Physics = (() => {
         onFire: pc.onFire,
         x: crate.x + rx,
         y: crate.y + ry,
-        vx: mom.vx + (rx / dist) * burst + (Math.random() - 0.5) * 24,
-        vy: mom.vy + (ry / dist) * burst - 14 - Math.random() * 18,
+        vx: mom.vx + (rx / dist) * burst + (Math.random() - 0.5) * 26,
+        vy: mom.vy + (ry / dist) * burst - 16 - Math.random() * 20,
         angle: crate.angle,
         omega: mom.omega + (Math.random() - 0.5) * 8.5,
         r: pc.r,
         life: maxLife,
         maxLife,
         bounces: 0,
+        settled: false,
       });
       return true;
     }
 
-    // Collapse ALL remaining planks of a wooden crate into spinning wood pieces carrying full momentum!
+    // Shatter a wooden crate into its real remaining jagged Voronoi wood/charcoal chunks carrying full momentum!
     function breakBurntCrate(crate, impactSpeed = 120, hitNx = 0, hitNy = 0, isWallHit = false) {
       if (crate.dead) return;
       crate.dead = true;
       wakeNear(crate.x, crate.y, 64);
 
-      const s = crate.woodSize || 28;
-      const st = crate.woodState;
+      const pieces = Sprites.splitLiveCrateIntoChunks(crate);
       const c = Math.cos(crate.angle);
       const sn = Math.sin(crate.angle);
 
-      // Emit each remaining structural plank as its own intact wooden plank piece!
-      let spawned = 0;
-      if (st) {
-        const buckets = [[], [], [], [], [], [], []];
-        for (let y = 0; y < s; y++) {
-          const ro = y * s;
-          for (let x = 0; x < s; x++) {
-            const idx = ro + x;
-            const v = st[idx];
-            if (v === 3) continue;
-            buckets[CRATE_PLANK_MAP[idx]].push({ x, y, state: v });
-          }
-        }
-        for (let p = 0; p < 7; p++) {
-          if (buckets[p].length < 3) continue;
-          const pc = Sprites.buildDetachedWoodChunk(buckets[p]);
-          if (!pc) continue;
-          const rx = pc.ox * c - pc.oy * sn;
-          const ry = pc.ox * sn + pc.oy * c;
-          const dist = Math.hypot(rx, ry) || 1;
-          const mom = computeBreakMomentum(crate, rx, ry, hitNx, hitNy, isWallHit);
-          const burst = 26 + Math.random() * 52;
-          const maxLife = 2.8 + Math.random() * 1.1;
+      for (const pc of pieces) {
+        const rx = pc.ox * c - pc.oy * sn;
+        const ry = pc.ox * sn + pc.oy * c;
+        const dist = Math.hypot(rx, ry) || 1;
+        const mom = computeBreakMomentum(crate, rx, ry, hitNx, hitNy, isWallHit);
+        const burst = 28 + Math.random() * 58;
+        const maxLife = 4.5 + Math.random() * 1.5;
 
-          pushShardParticle({
-            kind: "shard",
-            isWood: true,
-            piece: pc,
-            onFire: pc.onFire,
-            x: crate.x + rx,
-            y: crate.y + ry,
-            vx: mom.vx + (rx / dist) * burst + (Math.random() - 0.5) * 28,
-            vy: mom.vy + (ry / dist) * burst - 20 - Math.random() * 24,
-            angle: crate.angle,
-            omega: mom.omega + (Math.random() - 0.5) * 9,
-            r: pc.r,
-            life: maxLife,
-            maxLife,
-            bounces: 0,
-          });
-          spawned++;
-        }
-      }
-
-      if (spawned === 0) {
-        const pieces = Sprites.splitLiveCrateIntoChunks(crate);
-        for (const pc of pieces) {
-          const rx = pc.ox * c - pc.oy * sn;
-          const ry = pc.ox * sn + pc.oy * c;
-          const mom = computeBreakMomentum(crate, rx, ry, hitNx, hitNy, isWallHit);
-          const maxLife = 2.6 + Math.random() * 1.0;
-          pushShardParticle({
-            kind: "shard", isWood: true, piece: pc, onFire: pc.onFire,
-            x: crate.x + rx, y: crate.y + ry,
-            vx: mom.vx + (Math.random() - 0.5) * 40,
-            vy: mom.vy - 20 + (Math.random() - 0.5) * 35,
-            angle: crate.angle, omega: mom.omega + (Math.random() - 0.5) * 9,
-            r: pc.r, life: maxLife, maxLife, bounces: 0,
-          });
-        }
+        pushShardParticle({
+          kind: "shard",
+          isWood: true,
+          piece: pc,
+          onFire: pc.onFire,
+          x: crate.x + rx,
+          y: crate.y + ry,
+          vx: mom.vx + (rx / dist) * burst + (Math.random() - 0.5) * 28,
+          vy: mom.vy + (ry / dist) * burst - 22 - Math.random() * 26,
+          angle: crate.angle,
+          omega: mom.omega + (Math.random() - 0.5) * 9,
+          r: pc.r,
+          life: maxLife,
+          maxLife,
+          bounces: 0,
+          settled: false,
+        });
       }
 
       const vol = Math.min(0.75, 0.24 + (impactSpeed / 360) * 0.5);
       Sfx.play("wood_break", vol, 0.88 + Math.random() * 0.2);
     }
 
-    // Piece-by-piece wooden crate damage:
-    //  - Fresh crates stay WAY stronger than fragile pots, but hard hits snap off 1-2 individual planks!
-    //  - Burnt/damaged crates shed planks easily until the remaining skeleton collapses!
+    // Damage a crate on impact:
+    //  - Fresh crates stay VERY sturdy (way stronger than ceramic pots — never chip from normal drops!)
+    //  - Massive slams / iron / lightning chip off jagged wood chunks piece-by-piece until breaking apart!
+    //  - Burnt crates become dramatically more fragile and crumble easily!
     function damageCrate(crate, impulse, impactSpeed, hitX, hitY, hitNx = 0, hitNy = 0, isWallHit = false) {
       if (crate.dead || !crate.woodState) return;
       const totalPx = crate.woodSize * crate.woodSize;
       const burntFrac = (crate.charredCount + crate.missingCount + crate.burningCount * 0.5) / totalPx;
-      const missingPlanks = 7 - (crate.intactPlanks || 7);
 
-      if (burntFrac < 0.08 && missingPlanks === 0) {
-        // Fresh intact sturdy crate: WAY tougher than pots — needs a heavy slam, iron hit, or lightning!
-        if (impulse < 430) return;
-        const dmg = (impulse - 385) * 0.42;
+      if (burntFrac < 0.08) {
+        // Fresh sturdy wood: WAY stronger than pots — only takes damage from massive heavy slams or lightning!
+        if (impulse < 480) return;
+        const dmg = (impulse - 435) * 0.38;
         crate.hp -= dmg;
-        const planksToSnap = impulse >= 780 ? 2 : 1;
-        let snapped = false;
-        for (let k = 0; k < planksToSnap; k++) {
-          const pid = pickClosestIntactPlank(crate, hitX, hitY);
-          if (pid >= 0 && detachCratePlank(crate, pid, hitNx, hitNy, isWallHit, 1.0)) {
-            snapped = true;
-          }
-        }
-        if (crate.hp <= 0 || crate.intactPlanks <= 2) {
+        if (crate.hp <= 0 || crate.missingCount > totalPx * 0.52) {
           breakBurntCrate(crate, impactSpeed, hitNx, hitNy, isWallHit);
-        } else if (snapped) {
-          const vol = Math.min(0.68, 0.26 + (impactSpeed / 420) * 0.42);
-          Sfx.play("wood_break", vol, 1.04 + Math.random() * 0.16);
+        } else {
+          detachImpactWoodChunk(crate, hitX, hitY, hitNx, hitNy, isWallHit);
+          const vol = impactVol(impactSpeed, 110, 460, 0.72);
+          if (vol > 0.03) Sfx.play("wood_break", vol * 0.58, 1.04 + Math.random() * 0.16);
         }
         return;
       }
 
-      // Partially broken OR burnt crate: snaps off planks piece-by-piece much more easily!
-      const plankThreshold = Math.max(32, 230 - burntFrac * 290 - missingPlanks * 24);
-      if (impulse < plankThreshold) return;
-
-      const dmg = (impulse - plankThreshold * 0.65) * 0.65;
-      crate.hp -= dmg;
-
-      const planksToSnap = impulse >= plankThreshold * 2.4 ? 2 : 1;
-      for (let k = 0; k < planksToSnap; k++) {
-        const pid = pickClosestIntactPlank(crate, hitX, hitY);
-        if (pid >= 0) {
-          detachCratePlank(crate, pid, hitNx, hitNy, isWallHit, 0.95);
-        }
-      }
-
-      if (crate.hp <= 0 || crate.intactPlanks <= 2 || crate.missingCount > totalPx * 0.64) {
+      // Burnt or heavily chipped crate: fragility scales naturally with how much burned/broke away!
+      const breakThreshold = Math.max(28, 220 - burntFrac * 340);
+      if (impulse >= breakThreshold && (burntFrac > 0.22 || crate.hp <= 140)) {
         breakBurntCrate(crate, impactSpeed, hitNx, hitNy, isWallHit);
-      } else {
-        const vol = Math.min(0.65, 0.22 + (impactSpeed / 380) * 0.40);
-        Sfx.play("wood_break", vol, 0.98 + Math.random() * 0.18);
+      } else if (impulse >= breakThreshold * 0.55) {
+        crate.hp -= (impulse - breakThreshold * 0.4) * 0.55;
+        detachImpactWoodChunk(crate, hitX, hitY, hitNx, hitNy, isWallHit);
+        if (crate.hp <= 0 || crate.missingCount > totalPx * 0.56) {
+          breakBurntCrate(crate, impactSpeed, hitNx, hitNy, isWallHit);
+        } else {
+          const vol = Math.min(0.60, 0.20 + (impactSpeed / 380) * 0.36);
+          Sfx.play("wood_break", vol, 1.0 + Math.random() * 0.18);
+        }
       }
     }
 
@@ -891,54 +814,33 @@ window.Physics = (() => {
           if (changed) crate.woodVersion = (crate.woodVersion || 0) + 1;
         }
 
-        // 1. Automatic piece-by-piece crumbling: charred planks snap off cleanly on their own!
+        // 1. Automatic crumbling: charred edges break off organically chunk by chunk!
         if (crate.charredCount >= 10) {
           const burntFrac = (crate.charredCount + crate.missingCount) / totalPx;
-          crate.crumbleAccum += dt * (0.55 + burntFrac * 2.4);
-          if (crate.crumbleAccum >= 0.68) {
+          crate.crumbleAccum += dt * (0.45 + burntFrac * 2.2);
+          if (crate.crumbleAccum >= 0.72) {
             crate.crumbleAccum = 0;
             const st = crate.woodState;
-
-            // Check if any intact plank is heavily charred (>= 58%) -> snap that whole charred plank off!
-            let snappedPlank = false;
-            if (crate.brokenPlanks) {
-              const charPerPlank = [0, 0, 0, 0, 0, 0, 0];
-              for (let i = 0; i < totalPx; i++) {
-                if (st[i] === 2 || st[i] === 3) charPerPlank[CRATE_PLANK_MAP[i]]++;
-              }
-              for (let p = 0; p < 7; p++) {
-                if (!crate.brokenPlanks[p] && charPerPlank[p] >= CRATE_PLANK_COUNTS[p] * 0.58) {
-                  if (detachCratePlank(crate, p, 0, 0, false, 0.55)) {
-                    Sfx.play("wood_break", 0.22, 1.12 + Math.random() * 0.16);
-                    snappedPlank = true;
-                    break;
-                  }
-                }
+            const exposed = [];
+            for (let y = 0; y < s; y++) {
+              for (let x = 0; x < s; x++) {
+                const idx = y * s + x;
+                if (st[idx] !== 2) continue;
+                const onEdge =
+                  x === 0 || y === 0 || x === s - 1 || y === s - 1 ||
+                  st[idx - 1] === 3 || st[idx + 1] === 3 ||
+                  st[idx - s] === 3 || st[idx + s] === 3;
+                if (onEdge) exposed.push([x, y]);
               }
             }
-
-            if (!snappedPlank) {
-              const exposed = [];
-              for (let y = 0; y < s; y++) {
-                for (let x = 0; x < s; x++) {
-                  const idx = y * s + x;
-                  if (st[idx] !== 2) continue;
-                  const onEdge =
-                    x === 0 || y === 0 || x === s - 1 || y === s - 1 ||
-                    st[idx - 1] === 3 || st[idx + 1] === 3 ||
-                    st[idx - s] === 3 || st[idx + s] === 3;
-                  if (onEdge) exposed.push([x, y]);
-                }
-              }
-              if (exposed.length > 0) {
-                const [sx, sy] = exposed[Math.floor(Math.random() * exposed.length)];
-                detachBurntChunkFromCrate(crate, sx, sy);
-              }
+            if (exposed.length > 0) {
+              const [sx, sy] = exposed[Math.floor(Math.random() * exposed.length)];
+              detachBurntChunkFromCrate(crate, sx, sy);
             }
           }
 
-          // Once > 64% of the crate has burned/crumbled away or <= 2 planks left, collapse cleanly!
-          if (crate.intactPlanks <= 2 || ((crate.charredCount + crate.missingCount) / totalPx > 0.64 && crate.missingCount > 90)) {
+          // Once > 68% of the crate has burned/crumbled away, the fragile hollow husk collapses!
+          if ((crate.charredCount + crate.missingCount) / totalPx > 0.68 && crate.missingCount > 90) {
             breakBurntCrate(crate, 80);
             continue;
           }
@@ -1148,7 +1050,7 @@ window.Physics = (() => {
         const mom = computeBreakMomentum(pot, rx, ry, hitNx, hitNy, isWallHit);
         // Fire pot shards fly out faster from the explosion!
         const burst = (isFiery ? 105 : 42) + Math.random() * (isFiery ? 115 : 68);
-        const maxLife = (isFiery ? 3.2 : 2.6) + Math.random() * 0.9;
+        const maxLife = (isFiery ? 4.8 : 4.2) + Math.random() * 1.4;
 
         pushShardParticle({
           kind: "shard",
@@ -1164,6 +1066,7 @@ window.Physics = (() => {
           life: maxLife,
           maxLife,
           bounces: 0,
+          settled: false,
         });
       }
 
@@ -1254,6 +1157,7 @@ window.Physics = (() => {
           const dy = p.y - py;
           const r = radius + p.r + 6;
           if (dx * dx + dy * dy <= r * r) {
+            p.settled = false;
             p.vx += pvx * 2.5 * dt;
             p.vy += pvy * 2.5 * dt;
             p.omega += (dx * pvy - dy * pvx) * 0.012 * dt;
@@ -1934,17 +1838,30 @@ window.Physics = (() => {
       for (const p of world.particles) {
         p.life -= dt;
         if (p.kind === "shard") {
-          const halfDt = dt * 0.5;
-          const sLin = Math.pow(0.995, halfDt * 60);
-          const sAng = Math.pow(0.985, halfDt * 60);
-          for (let k = 0; k < 2; k++) {
-            p.vy += world.gravity * halfDt;
-            p.vx *= sLin;
-            p.omega *= sAng;
-            p.x += p.vx * halfDt;
-            p.y += p.vy * halfDt;
-            p.angle += p.omega * halfDt;
-            resolveShardWorldCollision(p);
+          // Fast-path resting floor shards so UNLIMITED shards cost nearly zero CPU!
+          if (!p.settled || world.gravity <= 0) {
+            const halfDt = dt * 0.5;
+            const sLin = Math.pow(0.995, halfDt * 60);
+            const sAng = Math.pow(0.985, halfDt * 60);
+            for (let k = 0; k < 2; k++) {
+              p.vy += world.gravity * halfDt;
+              p.vx *= sLin;
+              p.omega *= sAng;
+              p.x += p.vx * halfDt;
+              p.y += p.vy * halfDt;
+              p.angle += p.omega * halfDt;
+              resolveShardWorldCollision(p);
+            }
+            if (
+              world.gravity > 0 &&
+              p.y >= world.floorY - p.r - 0.6 &&
+              Math.abs(p.vx) < 2.5 &&
+              Math.abs(p.vy) < 2.5 &&
+              Math.abs(p.omega) < 0.08
+            ) {
+              p.vx = 0; p.vy = 0; p.omega = 0;
+              p.settled = true;
+            }
           }
 
           // Broken Fire Pot pieces are ON FIRE! Water immediately extinguishes them!
@@ -2012,17 +1929,12 @@ window.Physics = (() => {
           if (p.x > world.width - 7) { p.x = world.width - 7; p.vx = -Math.abs(p.vx) * 0.55; }
         }
       }
-      let nextShards = 0;
       const aliveParticles = [];
       for (let i = 0; i < world.particles.length; i++) {
         const p = world.particles[i];
-        if (p.life > 0) {
-          aliveParticles.push(p);
-          if (p.kind === "shard") nextShards++;
-        }
+        if (p.life > 0) aliveParticles.push(p);
       }
       world.particles = aliveParticles;
-      activeShardCount = nextShards;
     }
 
     function zapBody(b, hitX, hitY, dirX, dirY, power = 1.0) {
@@ -2050,8 +1962,8 @@ window.Physics = (() => {
       if (b.type === "pot" || b.type === "firepot") {
         damagePot(b, 225 + 135 * power, 280 + 110 * power, dirX, dirY, false);
       } else if (b.type === "crate") {
-        // Snap off 1-2 wooden planks right at the lightning strike point + ignite dry wood!
-        damageCrate(b, 445 + 175 * power, 280 + 95 * power, hitX, hitY, dirX, dirY, false);
+        // Chip a jagged wood chunk right at the lightning strike point + ignite dry wood!
+        damageCrate(b, 495 + 185 * power, 280 + 95 * power, hitX, hitY, dirX, dirY, false);
         if (!b.dead) {
           igniteCrateAtWorld(b, hitX, hitY);
           igniteCrateAtWorld(b, hitX + (Math.random() - 0.5) * 6, hitY + (Math.random() - 0.5) * 6);
