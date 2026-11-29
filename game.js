@@ -28,11 +28,14 @@
   let world = null;
   let activeTool = "grab";
   let potVariant = "pot";
-  const PLACEABLE_TOOLS = new Set(["ball", "pot", "firepot", "balloon", "domino", "crate", "iron", "tnt", "glass", "ice", "magnet", "spring"]);
+  const PLACEABLE_TOOLS = new Set(["ball", "pot", "firepot", "balloon", "domino", "ragdoll", "slime", "crate", "iron", "tnt", "glass", "ice", "magnet", "spring"]);
   let ballColor = "red";
   const BALL_COLORS = ["red", "cyan", "lime", "purple"];
   let nextBallColor = "red";
   let nextPipSeed = 0;
+  let placeAngle = 0;
+  let nextPortalColor = "orange";
+  let aimDraft = null;
   let lampOn = true;
   let slowMo = false;
   let paused = false;
@@ -124,6 +127,14 @@
   const bhParticles = [];
   let bhParticleAccum = 0;
   let bhSfxCooldown = 0;
+
+  // Freeze Ray (`Z`) & Reflective Ruby Laser (`A`) state
+  let freezeSfxCooldown = 0;
+  let freezeIceCooldown = 0;
+  let laserOrigin = null;
+  let laserSegments = [];
+  let laserHits = [];
+  let laserSfxCooldown = 0;
 
   // =========================================================================
   // UNLIMITED ONE-BODY EULERIAN PIXEL-ART WATER ENGINE (ZERO LAG, NO CAP!)
@@ -336,6 +347,12 @@
         for (let d = 0; d < drops; d++) {
           pourWaterAt(mx + (Math.random() - 0.5) * 10, my + (Math.random() - 0.5) * 8, false);
         }
+      };
+      world.onFanBlow = (fan, dirX, dirY, len, turbo, dt) => {
+        handleFanEnvironment(fan, dirX, dirY, len, turbo, dt);
+      };
+      world.onPortalTeleport = (x1, y1, x2, y2, exitColor) => {
+        handlePortalVfx(x1, y1, x2, y2, exitColor);
       };
       world.isWaterAt = (wx, wy) => isWaterNearWorld(wx, wy);
       world.onSteam = (wx, wy) => spawnSteamPuff(wx, wy);
@@ -1155,7 +1172,7 @@
 
     for (let bi = 0; bi < bLen; bi++) {
       const b = bodies[bi];
-      if (b.dead) continue;
+      if (b.dead || b.isSensor) continue;
       let gx0, gx1, gy0, gy1;
       if (b.shape === "circle") {
         const effR = Math.max(2, b.r - 0.8);
@@ -1608,11 +1625,14 @@
           b.type === "ball" ? 1.85 :
           b.type === "crate" ? 1.58 :
           b.type === "tnt" ? 1.48 :
+          b.type === "slime" ? 1.45 :
           b.type === "ice" ? 1.22 :
+          (b.type === "rag_head" || b.type === "rag_torso" || b.type === "rag_arm" || b.type === "rag_leg") ? 1.18 :
           b.type === "domino" ? 1.12 :
           (b.type === "pot" || b.type === "firepot") ? 1.15 :
           b.type === "spring" ? 0.85 :
           b.type === "glass" ? 0.62 :
+          b.type === "fan" ? 0.45 :
           b.type === "rock" ? 0.40 :
           (b.type === "iron" || b.type === "magnet") ? 0.30 : 1.15;
 
@@ -3202,6 +3222,391 @@
     }
   }
 
+  // =========================================================================
+  // FAN ENVIRONMENT PUSH, PORTAL VFX, FREEZE RAY (`Z`), & REFLECTIVE LASER (`A`)
+  // =========================================================================
+  function handleFanEnvironment(fan, dirX, dirY, len, turbo, dt) {
+    // Emit crisp pixel wind streaks directly from the Fan nozzle!
+    if (Math.random() < dt * (turbo ? 32 : 16)) {
+      const px = -dirY, py = dirX;
+      const spread = (Math.random() - 0.5) * 20;
+      const spd = (turbo ? 390 : 250) + Math.random() * 120;
+      windStreaks.push({
+        vortex: false,
+        x: fan.x + dirX * 14 + px * spread,
+        y: fan.y + dirY * 14 + py * spread,
+        vx: dirX * spd,
+        vy: dirY * spd,
+        dx: dirX,
+        dy: dirY,
+        len: turbo ? 12 + Math.random() * 10 : 8 + Math.random() * 8,
+        life: (len / spd) * 0.9,
+        maxLife: (len / spd),
+        bright: turbo || Math.random() < 0.3,
+      });
+    }
+    // Push water waves inside fan tunnel
+    if (hasWater && waterMass && waterVx) {
+      const minX = 3, maxX = Math.min(wfW - 4, (world.width - 7) >> 1);
+      const minY = 3, maxY = Math.min(wfH - 2, (world.floorY - 1) >> 1);
+      for (let d = 16; d <= len; d += 12) {
+        const wx = fan.x + dirX * d;
+        const wy = fan.y + dirY * d;
+        const gx = Math.floor(wx * 0.5);
+        const gy = Math.floor(wy * 0.5);
+        if (gx < minX || gx > maxX || gy < minY || gy > maxY) continue;
+        const idx = gy * wfW + gx;
+        if (waterMass[idx] > 0.04 && !solidMask[idx]) {
+          const nv = waterVx[idx] + dirX * (turbo ? 2.4 : 1.4) * dt * 12;
+          waterVx[idx] = nv > 3.0 ? 3.0 : nv < -3.0 ? -3.0 : nv;
+        }
+      }
+    }
+    // Bend 2D flames & firebolts in fan tunnel
+    if (flowX && flowY && fireCanvas) {
+      const fw = fireCanvas.width, fh = fireCanvas.height;
+      for (let d = 14; d <= len; d += 10) {
+        const cx = Math.round(fan.x + dirX * d);
+        const cy = Math.round(fan.y + dirY * d);
+        if (cx < 8 || cx >= fw - 8 || cy < 8 || cy >= fh - 8) continue;
+        const idx = cy * fw + cx;
+        flowX[idx] = Math.max(-5, Math.min(5, flowX[idx] + dirX * (turbo ? 3.5 : 2.1)));
+        flowY[idx] = Math.max(-5, Math.min(5, flowY[idx] + dirY * (turbo ? 3.5 : 2.1)));
+      }
+    }
+    for (const fb of fireBolts) {
+      const dx = fb.x - fan.x, dy = fb.y - fan.y;
+      const along = dx * dirX + dy * dirY;
+      if (along < 6 || along > len) continue;
+      if (Math.abs(dx * -dirY + dy * dirX) > 26) continue;
+      fb.vx += dirX * (turbo ? 920 : 540) * dt;
+      fb.vy += dirY * (turbo ? 920 : 540) * dt;
+    }
+  }
+
+  function handlePortalVfx(x1, y1, x2, y2, exitColor) {
+    for (let k = 0; k < 8; k++) {
+      const a = Math.random() * Math.PI * 2;
+      const spd = 45 + Math.random() * 85;
+      world.particles.push({
+        kind: exitColor === "orange" ? "fire_spark" : "electric_spark",
+        x: x2 + Math.cos(a) * 4,
+        y: y2 + Math.sin(a) * 4,
+        vx: Math.cos(a) * spd,
+        vy: Math.sin(a) * spd,
+        life: 0.16 + Math.random() * 0.14,
+        maxLife: 0.30,
+        size: 1,
+      });
+    }
+    Sfx.play("fire_whoosh", 0.34, exitColor === "orange" ? 1.55 : 1.78);
+  }
+
+  function tryFreezeWaterToIce(wx, wy) {
+    if (!hasWater || !waterMass || !world) return false;
+    const minX = 3, maxX = Math.min(wfW - 4, (world.width - 7) >> 1);
+    const minY = 3, maxY = Math.min(wfH - 2, (world.floorY - 1) >> 1);
+    const cx = Math.floor(wx * 0.5);
+    const cy = Math.floor(wy * 0.5);
+    const half = 6;
+    let sum = 0;
+    const x0 = Math.max(minX, cx - half), x1 = Math.min(maxX, cx + half);
+    const y0 = Math.max(minY, cy - half), y1 = Math.min(maxY, cy + half);
+    for (let gy = y0; gy <= y1; gy++) {
+      const ro = gy * wfW;
+      for (let gx = x0; gx <= x1; gx++) {
+        if (!solidMask[ro + gx]) sum += waterMass[ro + gx];
+      }
+    }
+    if (sum < 14) return false;
+    // Don't spawn an ice block overlapping an existing solid body
+    const bx = Math.max(20, Math.min(world.width - 20, wx));
+    const by = Math.max(20, Math.min(world.floorY - 15, wy));
+    for (const b of world.bodies) {
+      if (b.dead || b.isSensor) continue;
+      if (Math.hypot(b.x - bx, b.y - by) < 24) return false;
+    }
+    // Consume real water mass proportionally (conservation of mass!)
+    const removeFrac = Math.min(1.0, 26 / sum);
+    for (let gy = y0; gy <= y1; gy++) {
+      const ro = gy * wfW;
+      for (let gx = x0; gx <= x1; gx++) {
+        const idx = ro + gx;
+        if (!solidMask[idx] && waterMass[idx] > 0) {
+          waterMass[idx] = Math.max(0, waterMass[idx] * (1 - removeFrac));
+        }
+      }
+    }
+    spawnObject("ice", bx, by);
+    for (let k = 0; k < 8; k++) {
+      const a = Math.random() * Math.PI * 2;
+      world.particles.push({
+        kind: "frost_flake",
+        x: bx + Math.cos(a) * 10,
+        y: by + Math.sin(a) * 10,
+        vx: Math.cos(a) * 45,
+        vy: Math.sin(a) * 45 - 18,
+        life: 0.35 + Math.random() * 0.25,
+        maxLife: 0.60,
+        size: Math.random() < 0.4 ? 2 : 1,
+      });
+    }
+    Sfx.play("clink", 0.48, 1.65 + Math.random() * 0.2);
+    return true;
+  }
+
+  function updateFreezeSystem(dt) {
+    if (freezeSfxCooldown > 0) freezeSfxCooldown = Math.max(0, freezeSfxCooldown - dt);
+    if (freezeIceCooldown > 0) freezeIceCooldown = Math.max(0, freezeIceCooldown - dt);
+
+    if (activeTool !== "freeze" || !pointer.inside || !pointer.down) return;
+    if (pointer.button !== 0 && pointer.button !== 2) return;
+
+    const isBurst = pointer.button === 2;
+    const rad = isBurst ? 98 : 44;
+
+    // Immediately cool 2D flames & extinguish firebolts!
+    coolHeatRadius(pointer.x, pointer.y, rad * 0.9);
+    for (let i = fireBolts.length - 1; i >= 0; i--) {
+      const fb = fireBolts[i];
+      if (Math.hypot(fb.x - pointer.x, fb.y - pointer.y) <= rad) {
+        spawnSteamPuff(fb.x, fb.y);
+        fireBolts.splice(i, 1);
+      }
+    }
+
+    // Frost-coat bodies (makes them icy slippery & extinguishes fire/TNT fuses!)
+    for (const b of world.bodies) {
+      if (b.dead || b.isSensor) continue;
+      if (Math.hypot(b.x - pointer.x, b.y - pointer.y) <= rad + 12) {
+        world.freezeBody(b, 4.8);
+      }
+    }
+
+    // Freeze real Eulerian water into solid Ice Blocks!
+    if (freezeIceCooldown <= 0) {
+      if (isBurst) {
+        let made = false;
+        for (let k = 0; k < 4; k++) {
+          const a = Math.random() * Math.PI * 2;
+          const d = Math.random() * 68;
+          if (tryFreezeWaterToIce(pointer.x + Math.cos(a) * d, pointer.y + Math.sin(a) * d)) made = true;
+        }
+        if (made) freezeIceCooldown = 0.28;
+      } else if (tryFreezeWaterToIce(pointer.x, pointer.y)) {
+        freezeIceCooldown = 0.24;
+      }
+    }
+
+    // Shimmering cyan-white pixel snowflakes
+    const flakeCount = isBurst ? 6 : 2;
+    for (let k = 0; k < flakeCount; k++) {
+      const a = Math.random() * Math.PI * 2;
+      const d = Math.random() * (isBurst ? 56 : 16);
+      const spd = isBurst ? (55 + Math.random() * 90) : (24 + Math.random() * 50);
+      world.particles.push({
+        kind: "frost_flake",
+        x: pointer.x + Math.cos(a) * d,
+        y: pointer.y + Math.sin(a) * d,
+        vx: pointer.vx * 0.25 + Math.cos(a) * spd,
+        vy: pointer.vy * 0.25 + Math.sin(a) * spd - 12,
+        life: 0.28 + Math.random() * 0.32,
+        maxLife: 0.60,
+        size: Math.random() < 0.35 ? 2 : 1,
+      });
+    }
+
+    if (freezeSfxCooldown <= 0) {
+      Sfx.play("fire_whoosh", isBurst ? 0.26 : 0.16, 1.92 + Math.random() * 0.15);
+      freezeSfxCooldown = 0.22;
+    }
+  }
+
+  function getBoxHitNormal(b, px, py) {
+    const dx = px - b.x, dy = py - b.y;
+    const c = Math.cos(-b.angle), s = Math.sin(-b.angle);
+    const lx = dx * c - dy * s;
+    const ly = dx * s + dy * c;
+    const nxFrac = lx / Math.max(1, b.w * 0.5);
+    const nyFrac = ly / Math.max(1, b.h * 0.5);
+    let lnx = 0, lny = 0;
+    if (Math.abs(nxFrac) > Math.abs(nyFrac)) lnx = nxFrac >= 0 ? 1 : -1;
+    else lny = nyFrac >= 0 ? 1 : -1;
+    const rc = Math.cos(b.angle), rs = Math.sin(b.angle);
+    return { nx: lnx * rc - lny * rs, ny: lnx * rs + lny * rc };
+  }
+
+  function updateLaserSystem(dt) {
+    if (laserSfxCooldown > 0) laserSfxCooldown = Math.max(0, laserSfxCooldown - dt);
+    laserSegments.length = 0;
+    laserHits.length = 0;
+
+    if (activeTool !== "laser" || !pointer.inside || !pointer.down) {
+      laserOrigin = null;
+      return;
+    }
+    if (pointer.button !== 0 && pointer.button !== 2) return;
+
+    let sx, sy, ux, uy;
+    if (pointer.button === 2) {
+      // RMB: vertical cutting laser straight down from cursor!
+      sx = pointer.x; sy = pointer.y; ux = 0; uy = 1;
+    } else {
+      if (!laserOrigin) laserOrigin = { x: pointer.x, y: pointer.y };
+      sx = laserOrigin.x; sy = laserOrigin.y;
+      const dx = pointer.x - sx, dy = pointer.y - sy;
+      const d = Math.hypot(dx, dy);
+      if (d >= 5) { ux = dx / d; uy = dy / d; }
+      else { ux = 0; uy = 1; }
+    }
+
+    const maxDist = Math.hypot(world.width, world.height);
+    const step = 2.0;
+    let curX = sx, curY = sy;
+    let dirX = ux, dirY = uy;
+    let lastMirror = null;
+
+    for (let bounce = 0; bounce <= 4; bounce++) {
+      let hitX = curX, hitY = curY;
+      let hitBody = null;
+      let hitWater = false;
+
+      for (let dist = 4; dist <= maxDist; dist += step) {
+        const px = curX + dirX * dist;
+        const py = curY + dirY * dist;
+        if (px <= 7 || px >= world.width - 8 || py <= 7 || py >= world.floorY - 1) {
+          hitX = Math.max(7, Math.min(world.width - 8, px));
+          hitY = Math.max(7, Math.min(world.floorY - 1, py));
+          break;
+        }
+        const b = world.findBodyAt(px, py);
+        if (b && !b.dead && !b.isSensor && b !== lastMirror) {
+          hitX = px; hitY = py; hitBody = b;
+          break;
+        }
+        if (isWaterNearWorld(px, py)) {
+          hitX = px; hitY = py; hitWater = true;
+          break;
+        }
+        hitX = px; hitY = py;
+      }
+
+      laserSegments.push({ x1: curX, y1: curY, x2: hitX, y2: hitY, bounce });
+      laserHits.push({ x: hitX, y: hitY, mirror: !!(hitBody && (hitBody.type === "glass" || hitBody.type === "ice")) });
+
+      if (hitWater) {
+        // Boil water into rising steam puffs!
+        if (Math.random() < dt * 28) spawnSteamPuff(hitX, hitY - 2);
+        const gx = Math.floor(hitX * 0.5), gy = Math.floor(hitY * 0.5);
+        if (gx >= 3 && gx < wfW - 3 && gy >= 3 && gy < wfH - 2) {
+          const idx = gy * wfW + gx;
+          if (waterMass[idx] > 0.02) waterMass[idx] = Math.max(0, waterMass[idx] - 0.16 * dt);
+        }
+        break;
+      }
+
+      if (hitBody) {
+        if (hitBody.type === "glass" || hitBody.type === "ice") {
+          // Real optical mirror reflection off Glass & Ice blocks!!
+          if (hitBody.type === "ice") world.meltIce(hitBody, 18 * dt);
+          const n = getBoxHitNormal(hitBody, hitX, hitY);
+          const dot = dirX * n.nx + dirY * n.ny;
+          dirX = dirX - 2 * dot * n.nx;
+          dirY = dirY - 2 * dot * n.ny;
+          const dl = Math.hypot(dirX, dirY) || 1;
+          dirX /= dl; dirY /= dl;
+          curX = hitX + dirX * 2;
+          curY = hitY + dirY * 2;
+          lastMirror = hitBody;
+          if (Math.random() < dt * 26) {
+            world.particles.push({
+              kind: "electric_spark",
+              x: hitX, y: hitY,
+              vx: (Math.random() - 0.5) * 90, vy: (Math.random() - 0.5) * 90,
+              life: 0.12, maxLife: 0.12, size: 1,
+            });
+          }
+          continue;
+        }
+
+        // Intense ruby laser heating, burning, & photon push!
+        if (hitBody.type === "crate") {
+          world.igniteCrateAtWorld(hitBody, hitX, hitY);
+        } else if (hitBody.type === "tnt") {
+          world.igniteTNT(hitBody, 0.30);
+        } else if (hitBody.type === "balloon") {
+          world.popBalloon(hitBody);
+        } else if (hitBody.type === "pot" || hitBody.type === "firepot") {
+          hitBody.hp -= 160 * dt;
+          if (hitBody.hp <= 0) world.zapBody(hitBody, hitX, hitY, dirX, dirY, 0.9);
+        }
+        if (hitBody.invMass > 0 && !hitBody.pinned) {
+          world.wakeBody(hitBody);
+          hitBody.vx += dirX * 145 * Math.min(1.2, hitBody.invMass) * dt;
+          hitBody.vy += dirY * 145 * Math.min(1.2, hitBody.invMass) * dt;
+        }
+        injectHeat(hitX, hitY, 3.5, 195 * Math.min(1, dt * 30), dirX * 0.5, -1.2);
+      }
+
+      if (Math.random() < dt * 36) {
+        world.particles.push({
+          kind: "fire_spark",
+          x: hitX, y: hitY,
+          vx: -dirX * (45 + Math.random() * 65) + (Math.random() - 0.5) * 65,
+          vy: -dirY * (45 + Math.random() * 65) - 25 + (Math.random() - 0.5) * 65,
+          life: 0.14 + Math.random() * 0.16,
+          maxLife: 0.30,
+          size: 1,
+        });
+      }
+      break;
+    }
+
+    if (laserSfxCooldown <= 0) {
+      Sfx.play("fire_ignite", 0.18, 1.95 + Math.random() * 0.15);
+      laserSfxCooldown = 0.18;
+    }
+  }
+
+  function renderLaser() {
+    if (!world) return;
+    if (laserSegments.length > 0) {
+      ctx.save();
+      for (const seg of laserSegments) {
+        drawPixelLine(seg.x1 - 1, seg.y1, seg.x2 - 1, seg.y2, "#ff1a3e");
+        drawPixelLine(seg.x1 + 1, seg.y1, seg.x2 + 1, seg.y2, "#ff1a3e");
+        drawPixelLine(seg.x1, seg.y1 - 1, seg.x2, seg.y2 - 1, "#ff1a3e");
+        drawPixelLine(seg.x1, seg.y1 + 1, seg.x2, seg.y2 + 1, "#ff1a3e");
+        drawPixelLine(seg.x1, seg.y1, seg.x2, seg.y2, "#ffdce4");
+      }
+      for (const h of laserHits) {
+        const ix = Math.round(h.x), iy = Math.round(h.y);
+        ctx.fillStyle = h.mirror ? "#74ecff" : "#ff3658";
+        ctx.fillRect(ix - 3, iy, 7, 1);
+        ctx.fillRect(ix, iy - 3, 1, 7);
+        ctx.fillStyle = "#ffffff";
+        ctx.fillRect(ix - 1, iy - 1, 3, 3);
+      }
+      if (laserOrigin) {
+        const ox = Math.round(laserOrigin.x), oy = Math.round(laserOrigin.y);
+        ctx.fillStyle = "#ff2448";
+        ctx.fillRect(ox - 2, oy - 2, 5, 5);
+        ctx.fillStyle = "#ffffff";
+        ctx.fillRect(ox - 1, oy - 1, 3, 3);
+      }
+      ctx.restore();
+    } else if (activeTool === "laser" && pointer.inside) {
+      const ix = Math.round(pointer.x), iy = Math.round(pointer.y);
+      ctx.save();
+      ctx.fillStyle = "rgba(255, 58, 92, 0.88)";
+      ctx.fillRect(ix - 5, iy, 3, 1); ctx.fillRect(ix + 3, iy, 3, 1);
+      ctx.fillRect(ix, iy - 5, 1, 3); ctx.fillRect(ix, iy + 3, 1, 3);
+      ctx.fillStyle = "#ffffff";
+      ctx.fillRect(ix, iy, 1, 1);
+      ctx.restore();
+    }
+  }
+
   function getLampPos() {
     return {
       x: Math.round(world.width * 0.5),
@@ -3268,6 +3673,25 @@
           radius: 76 * flicker,
           strength: 0.95 * flicker,
         });
+      } else if (b.type === "fan" && b.fanTurboTimer > 0) {
+        lights.push({
+          kind: "electric",
+          x: b.x,
+          y: b.y,
+          z: 34,
+          radius: 68,
+          strength: 0.85,
+        });
+      } else if (b.type === "portal") {
+        const flicker = 1 + Math.sin(auraClock * 12 + b.id) * 0.08;
+        lights.push({
+          kind: b.portalColor === "orange" ? "fire" : "electric",
+          x: b.x,
+          y: b.y,
+          z: 38,
+          radius: 78 * flicker,
+          strength: 0.92 * flicker,
+        });
       }
     }
 
@@ -3317,6 +3741,26 @@
         z: 42,
         radius: (isRepel ? 140 : 112) * flicker,
         strength: (isRepel ? 1.45 : 1.05) * flicker,
+      });
+    } else if (activeTool === "freeze" && pointer.inside && pointer.down && (pointer.button === 0 || pointer.button === 2)) {
+      const isBurst = pointer.button === 2;
+      lights.push({
+        kind: "electric",
+        x: pointer.x,
+        y: pointer.y,
+        z: 36,
+        radius: isBurst ? 115 : 68,
+        strength: isBurst ? 1.15 : 0.78,
+      });
+    }
+    for (const h of laserHits) {
+      lights.push({
+        kind: h.mirror ? "electric" : "fire",
+        x: h.x,
+        y: h.y,
+        z: 34,
+        radius: 64,
+        strength: 1.05,
       });
     }
 
@@ -3723,6 +4167,41 @@
         restitution: 0.08, friction: 0.78, ...extra,
       });
     }
+    if (type === "slime") {
+      const mini = !!extra.isMini;
+      return world.addBody({
+        type: "slime", shape: "box", x, y, w: mini ? 16 : 26, h: mini ? 16 : 26,
+        mass: mini ? 0.75 : 1.65, restitution: 0.95, friction: 0.44, isMini: mini, ...extra,
+      });
+    }
+    if (type === "ragdoll") {
+      return world.spawnRagdoll(x, y);
+    }
+    if (type === "fan") {
+      const f = world.addBody({
+        type: "fan", shape: "box", x, y, w: 22, h: 26, mass: 3.6,
+        restitution: 0.12, friction: 0.80, angle: extra.angle !== undefined ? extra.angle : placeAngle, ...extra,
+      });
+      if (extra.pinned !== false) world.setPinned(f, true);
+      return f;
+    }
+    if (type === "portal") {
+      const pCol = extra.portalColor || nextPortalColor;
+      // Keep at most 1 Orange and 1 Cyan portal so pairs are always crystal clear!
+      for (let i = world.bodies.length - 1; i >= 0; i--) {
+        const b = world.bodies[i];
+        if (b.type === "portal" && b.portalColor === pCol) world.removeBody(b);
+      }
+      const p = world.addBody({
+        type: "portal", shape: "box", x, y, w: 12, h: 40,
+        isStatic: true, isSensor: true, portalColor: pCol,
+        angle: extra.angle !== undefined ? extra.angle : placeAngle, ...extra,
+      });
+      if (!extra.portalColor) {
+        nextPortalColor = nextPortalColor === "orange" ? "cyan" : "orange";
+      }
+      return p;
+    }
     return null;
   }
 
@@ -3742,6 +4221,10 @@
   function loadPreset(name) {
     dragState = null;
     rampDraft = null;
+    aimDraft = null;
+    laserOrigin = null;
+    laserSegments.length = 0;
+    laserHits.length = 0;
     fireBolts.length = 0;
     lightningBolts.length = 0;
     lightningAim = null;
@@ -3761,6 +4244,7 @@
     if (flowY) flowY.fill(0);
     heatLightsCache = [];
     world.bodies = [];
+    world.joints = [];
     world.particles = [];
     const w = world.width;
     const fy = world.floorY;
@@ -3906,8 +4390,32 @@
       Sprites.drawLitIce(ctx, b.x, b.y, b.angle, b.damageStage, light);
     } else if (b.type === "magnet") {
       Sprites.drawLitMagnet(ctx, b.x, b.y, b.angle, b.magBoostTimer > 0, light);
+    } else if (b.type === "slime") {
+      Sprites.drawLitSlime(ctx, b.x, b.y, b.w, b.h, b.angle, b.squashX, b.squashY, light, world.simTime);
+    } else if (b.type === "rag_head" || b.type === "rag_torso" || b.type === "rag_arm" || b.type === "rag_leg") {
+      Sprites.drawLitRagdollPart(ctx, b, light);
+    } else if (b.type === "fan") {
+      Sprites.drawLitFan(ctx, b.x, b.y, b.angle, b.fanTurboTimer > 0, light, world.simTime);
+    } else if (b.type === "portal") {
+      Sprites.drawLitPortal(ctx, b.x, b.y, b.angle, b.portalColor, world.simTime);
     } else if (b.type === "spring") {
       Sprites.drawLitSpring(ctx, b.x, b.y, b.angle, b.springTimer > 0, light);
+    }
+
+    if (b.frozenTimer > 0) {
+      const rx = b.shape === "circle" ? b.r : b.w * 0.5;
+      const ry = b.shape === "circle" ? b.r : b.h * 0.5;
+      ctx.save();
+      ctx.globalAlpha = Math.min(0.65, b.frozenTimer * 0.35);
+      ctx.translate(Math.round(b.x), Math.round(b.y));
+      ctx.rotate(b.angle);
+      ctx.strokeStyle = "#9ef2ff";
+      ctx.lineWidth = 1;
+      ctx.strokeRect(-rx, -ry, rx * 2, ry * 2);
+      ctx.fillStyle = "#e8feff";
+      ctx.fillRect(-rx + 1, -ry + 1, 3, 1);
+      ctx.fillRect(rx - 4, ry - 2, 3, 1);
+      ctx.restore();
     }
 
     if (b.pinned) {
@@ -3924,7 +4432,7 @@
 
   function renderParticles(emissiveOnly) {
     for (const p of world.particles) {
-      const isEmissive = p.kind === "fire_spark" || p.kind === "electric_spark";
+      const isEmissive = p.kind === "fire_spark" || p.kind === "electric_spark" || p.kind === "frost_flake";
       if (isEmissive !== emissiveOnly) continue;
 
       const fadeWindow = p.kind === "shard" ? 0.9 : 0.22;
@@ -3950,6 +4458,10 @@
         const iy = Math.round(p.y);
         ctx.fillStyle = col;
         ctx.fillRect(ix, iy, p.size, p.size);
+      } else if (p.kind === "frost_flake") {
+        const t = 1 - p.life / p.maxLife;
+        ctx.fillStyle = t < 0.45 ? "#ffffff" : "#8ceaff";
+        ctx.fillRect(Math.round(p.x), Math.round(p.y), p.size, p.size);
       } else if (p.kind === "dust_chip") {
         const col = p.tone === 0 ? "#a49ba2" : p.tone === 1 ? "#746d7a" : "#8c6244";
         ctx.fillStyle = col;
@@ -4006,8 +4518,61 @@
     ctx.restore();
   }
 
+  function renderAimDraft(lights) {
+    if (!aimDraft) return;
+    const { tool, x, y, angle } = aimDraft;
+    const light = computeLightAt(x, y, lights);
+    const previewLight = { lx: light.lx, ly: light.ly, lz: light.lz, intensity: Math.max(0.8, light.intensity) };
+    ctx.save();
+    ctx.globalAlpha = 0.85;
+    if (tool === "fan") {
+      Sprites.drawLitFan(ctx, x, y, angle, false, previewLight, world.simTime);
+    } else if (tool === "portal") {
+      Sprites.drawLitPortal(ctx, x, y, angle, nextPortalColor, world.simTime);
+    }
+    const dx = Math.cos(angle), dy = Math.sin(angle);
+    const tipX = x + dx * 28, tipY = y + dy * 28;
+    const col = tool === "portal" ? (nextPortalColor === "orange" ? "#ffc236" : "#5ae8ff") : "#9ceeff";
+    drawPixelLine(x + dx * 10, y + dy * 10, tipX, tipY, col);
+    drawPixelLine(tipX, tipY, tipX - Math.cos(angle - 0.55) * 6, tipY - Math.sin(angle - 0.55) * 6, "#ffffff");
+    drawPixelLine(tipX, tipY, tipX - Math.cos(angle + 0.55) * 6, tipY - Math.sin(angle + 0.55) * 6, "#ffffff");
+    ctx.restore();
+  }
+
   function renderPlacePreview(lights) {
-    if (!pointer.inside || dragState || rampDraft) return;
+    if (!pointer.inside || dragState || rampDraft || aimDraft) return;
+    if (activeTool === "freeze") {
+      const ix = Math.round(pointer.x), iy = Math.round(pointer.y);
+      ctx.save();
+      ctx.fillStyle = "rgba(130, 232, 255, 0.88)";
+      ctx.fillRect(ix - 5, iy, 11, 1);
+      ctx.fillRect(ix, iy - 5, 1, 11);
+      ctx.fillStyle = "#ffffff";
+      ctx.fillRect(ix - 1, iy - 1, 3, 3);
+      ctx.restore();
+      return;
+    }
+    if (activeTool === "fan" || activeTool === "portal") {
+      if (pointer.down) return;
+      const x = pointer.x, y = pointer.y;
+      const light = computeLightAt(x, y, lights);
+      const previewLight = { lx: light.lx, ly: light.ly, lz: light.lz, intensity: Math.max(0.75, light.intensity) };
+      ctx.save();
+      ctx.globalAlpha = 0.62;
+      if (activeTool === "fan") {
+        Sprites.drawLitFan(ctx, x, y, placeAngle, false, previewLight, world.simTime);
+      } else {
+        Sprites.drawLitPortal(ctx, x, y, placeAngle, nextPortalColor, world.simTime);
+      }
+      const dx = Math.cos(placeAngle), dy = Math.sin(placeAngle);
+      const tipX = x + dx * 22, tipY = y + dy * 22;
+      const col = activeTool === "portal" ? (nextPortalColor === "orange" ? "#ffc236" : "#5ae8ff") : "#9ceeff";
+      drawPixelLine(x + dx * 10, y + dy * 10, tipX, tipY, col);
+      drawPixelLine(tipX, tipY, tipX - Math.cos(placeAngle - 0.55) * 5, tipY - Math.sin(placeAngle - 0.55) * 5, "#ffffff");
+      drawPixelLine(tipX, tipY, tipX - Math.cos(placeAngle + 0.55) * 5, tipY - Math.sin(placeAngle + 0.55) * 5, "#ffffff");
+      ctx.restore();
+      return;
+    }
     if (activeTool === "fireball") {
       if (pointer.down && pointer.button === 0) return;
       const ix = Math.round(pointer.x);
@@ -4098,13 +4663,22 @@
       Sprites.drawLitIce(ctx, x, y, 0, 0, previewLight);
     } else if (tool === "magnet") {
       Sprites.drawLitMagnet(ctx, x, y, 0, false, previewLight);
+    } else if (tool === "slime") {
+      Sprites.drawLitSlime(ctx, x, y, 26, 26, 0, 1, 1, previewLight, world.simTime);
+    } else if (tool === "ragdoll") {
+      Sprites.drawLitRagdollPart(ctx, { type: "rag_head", x, y: y - 16, angle: 0 }, previewLight);
+      Sprites.drawLitRagdollPart(ctx, { type: "rag_torso", x, y: y - 2, angle: 0 }, previewLight);
+      Sprites.drawLitRagdollPart(ctx, { type: "rag_arm", x: x - 7.5, y: y - 3, angle: 0 }, previewLight);
+      Sprites.drawLitRagdollPart(ctx, { type: "rag_arm", x: x + 7.5, y: y - 3, angle: 0 }, previewLight);
+      Sprites.drawLitRagdollPart(ctx, { type: "rag_leg", x: x - 3.2, y: y + 11.5, angle: 0 }, previewLight);
+      Sprites.drawLitRagdollPart(ctx, { type: "rag_leg", x: x + 3.2, y: y + 11.5, angle: 0 }, previewLight);
     } else if (tool === "spring") {
       Sprites.drawLitSpring(ctx, x, y, 0, false, previewLight);
     }
 
     // Crisp corner bracket reticle around hover preview bounds
-    const hw = tool === "ball" || tool === "balloon" ? 13 : tool === "domino" ? 7 : tool === "spring" ? 18 : tool === "magnet" ? 15 : 16;
-    const hh = tool === "ball" || tool === "balloon" ? 13 : tool === "domino" ? 18 : tool === "spring" ? 10 : tool === "magnet" ? 15 : 16;
+    const hw = tool === "ball" || tool === "balloon" ? 13 : tool === "domino" ? 7 : tool === "ragdoll" ? 12 : tool === "spring" ? 18 : tool === "magnet" || tool === "slime" ? 15 : 16;
+    const hh = tool === "ball" || tool === "balloon" ? 13 : tool === "domino" ? 18 : tool === "ragdoll" ? 23 : tool === "spring" ? 10 : tool === "magnet" || tool === "slime" ? 15 : 16;
     const ix = Math.round(x);
     const iy = Math.round(y);
     ctx.globalAlpha = 0.85;
@@ -4158,8 +4732,10 @@
     renderWind();
     renderEarth();
     renderBlackHole();
+    renderLaser();
     renderDragTether();
     renderRampDraft();
+    renderAimDraft(lights);
     renderPlacePreview(lights);
 
     if (paused) {
@@ -4264,7 +4840,7 @@
     pointer.down = true;
     pointer.button = e.button;
 
-    if ((e.button === 2 && activeTool !== "water" && activeTool !== "wind" && activeTool !== "earth" && activeTool !== "blackhole") || activeTool === "erase") {
+    if ((e.button === 2 && activeTool !== "water" && activeTool !== "wind" && activeTool !== "earth" && activeTool !== "blackhole" && activeTool !== "freeze" && activeTool !== "laser") || activeTool === "erase") {
       eraseWaterNear(x, y, 16);
       const hit = world.findBodyAt(x, y);
       if (hit) world.removeBody(hit);
@@ -4318,6 +4894,22 @@
 
     if (activeTool === "ramp") {
       rampDraft = { x1: x, y1: y, x2: x, y2: y, thickness: rampThickness };
+      return;
+    }
+
+    if (activeTool === "fan" || activeTool === "portal") {
+      aimDraft = { tool: activeTool, x, y, angle: placeAngle, dragged: false };
+      return;
+    }
+
+    if (activeTool === "laser") {
+      if (e.button === 0) laserOrigin = { x, y };
+      Sfx.play("fire_ignite", 0.22, 1.98);
+      return;
+    }
+
+    if (activeTool === "freeze") {
+      Sfx.play("fire_whoosh", 0.20, 1.92);
       return;
     }
 
@@ -4412,11 +5004,20 @@
     pointer.y = y;
     pointer.inside = true;
 
-    if (pointer.down && ((pointer.button === 2 && activeTool !== "water" && activeTool !== "wind" && activeTool !== "earth" && activeTool !== "blackhole") || activeTool === "erase")) {
+    if (pointer.down && ((pointer.button === 2 && activeTool !== "water" && activeTool !== "wind" && activeTool !== "earth" && activeTool !== "blackhole" && activeTool !== "freeze" && activeTool !== "laser") || activeTool === "erase")) {
       eraseWaterNear(x, y, 16);
       const hit = world.findBodyAt(x, y);
       if (hit) world.removeBody(hit);
       return;
+    }
+
+    if (aimDraft) {
+      const dx = x - aimDraft.x;
+      const dy = y - aimDraft.y;
+      if (Math.hypot(dx, dy) >= 7) {
+        aimDraft.angle = Math.atan2(dy, dx);
+        aimDraft.dragged = true;
+      }
     }
 
     if (dragState) {
@@ -4456,6 +5057,17 @@
       dragState = null;
       canvas.classList.remove("dragging");
     }
+    if (aimDraft) {
+      const d = aimDraft;
+      aimDraft = null;
+      placeAngle = d.angle;
+      const created = spawnObject(d.tool, d.x, d.y, { angle: d.angle });
+      if (created) {
+        if (d.tool === "portal") Sfx.play("fire_whoosh", 0.36, 1.65);
+        else Sfx.play("iron", 0.42, 1.15);
+      }
+    }
+    laserOrigin = null;
     if (rampDraft) {
       const r = spawnRamp(rampDraft.x1, rampDraft.y1, rampDraft.x2, rampDraft.y2, rampDraft.thickness);
       if (r) Sfx.play("wood", 0.35, 0.95);
@@ -4471,6 +5083,11 @@
       e.preventDefault();
       rampThickness = Math.max(6, Math.min(24, rampThickness + (e.deltaY < 0 ? 2 : -2)));
       if (rampDraft) rampDraft.thickness = rampThickness;
+    } else if (activeTool === "fan" || activeTool === "portal") {
+      e.preventDefault();
+      const step = Math.PI / 12;
+      placeAngle += e.deltaY < 0 ? -step : step;
+      if (aimDraft) aimDraft.angle = placeAngle;
     }
   }, { passive: false });
 
@@ -4530,8 +5147,21 @@
 
   function serializeWorld() {
     const items = [];
+    const savedRagdolls = new Set();
     for (const b of world.bodies) {
       if (b.dead) continue;
+      if (b.ragdollId) {
+        if (b.type !== "rag_torso" || savedRagdolls.has(b.ragdollId)) continue;
+        savedRagdolls.add(b.ragdollId);
+        items.push({
+          type: "ragdoll",
+          rx: +(b.x / world.width).toFixed(5),
+          yf: +(world.floorY - b.y).toFixed(2),
+          angle: 0,
+          pinned: false,
+        });
+        continue;
+      }
       const entry = {
         type: b.type,
         rx: +(b.x / world.width).toFixed(5),
@@ -4545,6 +5175,8 @@
       if (b.type === "ball" || b.type === "balloon") entry.color = b.color;
       if (b.type === "rock") entry.rockSeed = b.rockSeed || 0;
       if (b.type === "domino") entry.pipSeed = b.pipSeed || 0;
+      if (b.type === "slime" && b.isMini) entry.isMini = true;
+      if (b.type === "portal") entry.portalColor = b.portalColor;
       if (b.type === "tnt" && b.fuseTimer > 0) entry.fuseTimer = +b.fuseTimer.toFixed(2);
       if (b.type === "ramp") {
         entry.w = +b.w.toFixed(2);
@@ -4571,6 +5203,10 @@
   function clearWorldState() {
     dragState = null;
     rampDraft = null;
+    aimDraft = null;
+    laserOrigin = null;
+    laserSegments.length = 0;
+    laserHits.length = 0;
     fireBolts.length = 0;
     lightningBolts.length = 0;
     lightningAim = null;
@@ -4590,6 +5226,7 @@
     if (flowY) flowY.fill(0);
     heatLightsCache = [];
     world.bodies = [];
+    world.joints = [];
     world.particles = [];
   }
 
@@ -4627,6 +5264,9 @@
           onFire: it.onFire,
           rockSeed: it.rockSeed,
           pipSeed: it.pipSeed,
+          isMini: it.isMini,
+          portalColor: it.portalColor,
+          pinned: it.pinned,
           fuseTimer: it.fuseTimer || 0,
         });
       }
@@ -4782,6 +5422,18 @@
     "N": "magnet",
     "v": "blackhole",
     "V": "blackhole",
+    "h": "ragdoll",
+    "H": "ragdoll",
+    "s": "slime",
+    "S": "slime",
+    "x": "fan",
+    "X": "fan",
+    "o": "portal",
+    "O": "portal",
+    "z": "freeze",
+    "Z": "freeze",
+    "a": "laser",
+    "A": "laser",
   };
 
   window.addEventListener("keydown", (e) => {
@@ -4822,6 +5474,8 @@
       updateWindSystem(dt);
       updateEarthSystem(dt);
       updateBlackHoleSystem(dt);
+      updateFreezeSystem(dt);
+      updateLaserSystem(dt);
       world.step(dt, dragState);
     }
 

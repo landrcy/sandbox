@@ -1863,6 +1863,389 @@ window.Sprites = (() => {
   })();
 
   // =========================================================================
+  // 5I. TRANSLUCENT JIGGLY SLIME CUBE (26x26 & 16x16 MINI-SLIMES!)
+  // =========================================================================
+  const SLIME_RAMP_RGB = [
+    [22, 108, 44],
+    [40, 168, 58],
+    [82, 224, 78],
+    [154, 248, 128],
+    [228, 255, 206],
+  ];
+  const slimeCache = new Map();
+
+  function drawLitSlime(ctx, x, y, w, h, angle, sx, sy, light, simTime) {
+    const size = Math.round(w);
+    const { lx, ly, lz, hx, hy, hz, intensity } = toLocalLight(light, angle);
+    const key = `${size}|${Math.round(lx * 5)},${Math.round(ly * 5)},${Math.round(Math.min(1.35, intensity) * 8)}`;
+
+    const cached = cacheGetOrSet(slimeCache, key, 192, () => {
+      const s = size;
+      const { c, ctx: sctx } = makeCanvas(s, s);
+      const img = sctx.createImageData(s, s);
+      const data = img.data;
+      const half = (s - 1) * 0.5;
+      const intScale = Math.min(1.22, 0.36 + intensity * 0.82);
+
+      for (let py = 0; py < s; py++) {
+        for (let px = 0; px < s; px++) {
+          // Rounded jelly corners
+          const corner =
+            (px === 0 || px === s - 1) && (py <= 1 || py >= s - 2) ||
+            (py === 0 || py === s - 1) && (px <= 1 || px >= s - 2);
+          if (corner) continue;
+
+          const off = (py * s + px) << 2;
+          const border =
+            px === 0 || py === 0 || px === s - 1 || py === s - 1 ||
+            ((px === 1 || px === s - 2) && (py === 1 || py === s - 2));
+          if (border) {
+            data[off] = 16;
+            data[off + 1] = 68;
+            data[off + 2] = 34;
+            data[off + 3] = 235;
+            continue;
+          }
+
+          const nx = ((px - half) / half) * 0.72;
+          const ny = ((py - half) / half) * 0.72;
+          const nz = Math.sqrt(Math.max(0.10, 1 - Math.min(0.90, nx * nx + ny * ny)));
+          const ndotl = nx * lx + ny * ly + nz * lz;
+          const ndoth = nx * hx + ny * hy + nz * hz;
+          const distCore = Math.hypot(px - half, py - half) / half;
+
+          let rgb;
+          let alpha = distCore < 0.56 ? 215 : 178;
+          if (intensity > 0.28 && ndoth > 0.935) {
+            rgb = [242, 255, 232];
+            alpha = 242;
+          } else {
+            const coreDark = distCore < 0.45 ? -0.14 : 0.06;
+            const litVal = Math.max(0, Math.min(1, (ndotl * 0.62 + 0.48 + coreDark) * intScale));
+            rgb = pickDitheredRamp(SLIME_RAMP_RGB, litVal, px, py);
+          }
+          data[off] = rgb[0];
+          data[off + 1] = rgb[1];
+          data[off + 2] = rgb[2];
+          data[off + 3] = alpha;
+        }
+      }
+      sctx.putImageData(img, 0, 0);
+      return c;
+    });
+
+    ctx.save();
+    ctx.translate(Math.round(x), Math.round(y));
+    ctx.rotate(angle);
+    ctx.scale(sx || 1, sy || 1);
+    const half = Math.floor(size * 0.5);
+    ctx.drawImage(cached, -half, -half);
+    // Cute suspended pixel bubbles inside the jelly!
+    const bob = Math.sin(simTime * 4.2 + x * 0.1) * 1.1;
+    ctx.fillStyle = "rgba(232, 255, 212, 0.85)";
+    ctx.fillRect(Math.round(-half * 0.35), Math.round(-half * 0.25 + bob), 2, 2);
+    if (size >= 22) {
+      ctx.fillRect(Math.round(half * 0.25), Math.round(half * 0.2 - bob), 2, 1);
+      ctx.fillStyle = "rgba(20, 74, 34, 0.85)";
+      // Tiny cute slime eyes!
+      ctx.fillRect(-4, -2, 2, 2);
+      ctx.fillRect(2, -2, 2, 2);
+      ctx.fillStyle = "#e8ffd8";
+      ctx.fillRect(-4, -2, 1, 1);
+      ctx.fillRect(2, -2, 1, 1);
+    }
+    ctx.restore();
+  }
+
+  const slimeIconSprite = (() => {
+    const { c, ctx } = makeCanvas(26, 26);
+    drawLitSlime(ctx, 13, 13, 24, 24, 0, 1, 1, { lx: -0.5, ly: -0.55, lz: 0.66, intensity: 1.0 }, 0);
+    return c;
+  })();
+
+  // =========================================================================
+  // 5J. ARTICULATED WOODEN WORKSHOP DUMMY RAGDOLL (HEAD, TORSO, ARMS, LEGS)
+  // =========================================================================
+  const DUMMY_WOOD_RAMP = [
+    [110, 68, 42],
+    [156, 102, 62],
+    [198, 140, 88],
+    [232, 182, 124],
+    [252, 220, 168],
+  ];
+  const DUMMY_TUNIC_RAMP = [
+    [42, 72, 98],
+    [62, 108, 142],
+    [92, 152, 188],
+    [142, 198, 224],
+  ];
+  const ragHeadCache = new Map();
+  const ragTorsoCache = new Map();
+  const ragLimbCache = new Map();
+
+  function drawLitRagdollPart(ctx, b, light) {
+    const { lx, ly, lz, intensity } = toLocalLight(light, b.angle);
+    const lKey = `${Math.round(lx * 5)},${Math.round(ly * 5)},${Math.round(Math.min(1.35, intensity) * 8)}`;
+    const intScale = Math.min(1.22, 0.32 + intensity * 0.84);
+
+    if (b.type === "rag_head") {
+      const cached = cacheGetOrSet(ragHeadCache, lKey, 128, () => {
+        const s = 15;
+        const { c, ctx: hctx } = makeCanvas(s, s);
+        const img = hctx.createImageData(s, s);
+        const data = img.data;
+        const inside = new Uint8Array(s * s);
+        for (let py = 1; py < s - 1; py++) {
+          for (let px = 1; px < s - 1; px++) {
+            const dx = (px - 7) / 6.1;
+            const dy = (py - 7) / 6.3;
+            if (dx * dx + dy * dy <= 1.0) inside[py * s + px] = 1;
+          }
+        }
+        for (let py = 0; py < s; py++) {
+          for (let px = 0; px < s; px++) {
+            const i = py * s + px;
+            const off = i << 2;
+            if (!inside[i]) {
+              if ((px > 0 && inside[i - 1]) || (px < s - 1 && inside[i + 1]) || (py > 0 && inside[i - s]) || (py < s - 1 && inside[i + s])) {
+                data[off] = 28; data[off + 1] = 16; data[off + 2] = 22; data[off + 3] = 255;
+              }
+              continue;
+            }
+            const nx = (px - 7) / 6.1;
+            const ny = (py - 7) / 6.3;
+            const nz = Math.sqrt(Math.max(0.08, 1 - Math.min(0.92, nx * nx + ny * ny)));
+            const lit = Math.max(0, Math.min(1, ((nx * lx + ny * ly + nz * lz) * 0.62 + 0.46) * intScale));
+            const isEye = (py === 6 || py === 7) && (px === 5 || px === 9);
+            const isBand = py === 4;
+            const rgb = isEye ? [26, 18, 28] : isBand ? [184, 58, 54] : pickDitheredRamp(DUMMY_WOOD_RAMP, lit, px, py);
+            data[off] = rgb[0]; data[off + 1] = rgb[1]; data[off + 2] = rgb[2]; data[off + 3] = 255;
+          }
+        }
+        hctx.putImageData(img, 0, 0);
+        return c;
+      });
+      ctx.save();
+      ctx.translate(Math.round(b.x), Math.round(b.y));
+      ctx.rotate(b.angle);
+      ctx.drawImage(cached, -7, -7);
+      ctx.restore();
+      return;
+    }
+
+    if (b.type === "rag_torso") {
+      const cached = cacheGetOrSet(ragTorsoCache, lKey, 128, () => {
+        const w = 12, h = 16;
+        const { c, ctx: tctx } = makeCanvas(w, h);
+        const img = tctx.createImageData(w, h);
+        const data = img.data;
+        for (let py = 0; py < h; py++) {
+          for (let px = 0; px < w; px++) {
+            const off = (py * w + px) << 2;
+            const border = px === 0 || py === 0 || px === w - 1 || py === h - 1;
+            let rgb;
+            if (border) {
+              rgb = [26, 16, 22];
+            } else {
+              const nx = ((px - 5.5) / 5.5) * 0.68;
+              const ny = ((py - 7.5) / 7.5) * 0.45;
+              const nz = Math.sqrt(Math.max(0.15, 1 - Math.min(0.85, nx * nx + ny * ny)));
+              const lit = Math.max(0, Math.min(1, ((nx * lx + ny * ly + nz * lz) * 0.62 + 0.48) * intScale));
+              const isBelt = py === 11 || py === 12;
+              const isBuckle = isBelt && (px === 5 || px === 6);
+              if (isBuckle) rgb = [242, 198, 76];
+              else if (isBelt) rgb = [56, 34, 28];
+              else rgb = pickDitheredRamp(DUMMY_TUNIC_RAMP, lit, px, py);
+            }
+            data[off] = rgb[0]; data[off + 1] = rgb[1]; data[off + 2] = rgb[2]; data[off + 3] = 255;
+          }
+        }
+        tctx.putImageData(img, 0, 0);
+        return c;
+      });
+      ctx.save();
+      ctx.translate(Math.round(b.x), Math.round(b.y));
+      ctx.rotate(b.angle);
+      ctx.drawImage(cached, -6, -8);
+      ctx.restore();
+      return;
+    }
+
+    // Arms & Legs
+    const isLeg = b.type === "rag_leg";
+    const key = `${isLeg ? "L" : "A"}|${lKey}`;
+    const cached = cacheGetOrSet(ragLimbCache, key, 160, () => {
+      const w = 6, h = isLeg ? 14 : 13;
+      const { c, ctx: lctx } = makeCanvas(w, h);
+      const img = lctx.createImageData(w, h);
+      const data = img.data;
+      for (let py = 0; py < h; py++) {
+        for (let px = 0; px < w; px++) {
+          const off = (py * w + px) << 2;
+          const border = px === 0 || py === 0 || px === w - 1 || py === h - 1;
+          let rgb;
+          if (border) {
+            rgb = [26, 16, 22];
+          } else {
+            const nx = ((px - 2.5) / 2.5) * 0.72;
+            const ny = ((py - h * 0.5) / (h * 0.5)) * 0.35;
+            const nz = Math.sqrt(Math.max(0.15, 1 - Math.min(0.85, nx * nx + ny * ny)));
+            const lit = Math.max(0, Math.min(1, ((nx * lx + ny * ly + nz * lz) * 0.62 + 0.46) * intScale));
+            if (isLeg && py >= h - 4) rgb = [68, 42, 34]; // Cute leather boots
+            else if (py === 5 || py === 6) rgb = [110, 120, 146]; // Steel hinge band
+            else rgb = pickDitheredRamp(DUMMY_WOOD_RAMP, lit, px, py);
+          }
+          data[off] = rgb[0]; data[off + 1] = rgb[1]; data[off + 2] = rgb[2]; data[off + 3] = 255;
+        }
+      }
+      lctx.putImageData(img, 0, 0);
+      return c;
+    });
+    ctx.save();
+    ctx.translate(Math.round(b.x), Math.round(b.y));
+    ctx.rotate(b.angle);
+    ctx.drawImage(cached, -3, isLeg ? -7 : -6);
+    ctx.restore();
+  }
+
+  // =========================================================================
+  // 5K. PLACEABLE BRASS & STEEL WIND FAN (24x28, 4-FRAME SPINNING BLADES!)
+  // =========================================================================
+  const BRASS_RAMP_RGB = [
+    [98, 66, 30],
+    [152, 108, 46],
+    [206, 158, 68],
+    [248, 212, 118],
+  ];
+  const fanScratch = makeCanvas(24, 28);
+
+  function drawLitFan(ctx, x, y, angle, turbo, light, simTime) {
+    const fctx = fanScratch.ctx;
+    fctx.clearRect(0, 0, 24, 28);
+    const { lx, ly, intensity } = toLocalLight(light, angle);
+    const intScale = Math.min(1.22, 0.34 + intensity * 0.82);
+
+    // Rear motor housing (left half x=1..12)
+    fctx.fillStyle = turbo ? "#36c8ff" : "#18121e";
+    fctx.fillRect(1, 5, 13, 18);
+    for (let py = 6; py <= 21; py++) {
+      const ny = (py - 13.5) / 8;
+      const lit = Math.max(0, Math.min(1, (-lx * 0.4 + ny * ly * 0.6 + 0.5) * intScale));
+      const col = pickDitheredRamp(IRON_RAMP_RGB, lit, 6, py);
+      fctx.fillStyle = `rgb(${col[0]},${col[1]},${col[2]})`;
+      fctx.fillRect(2, py, 11, 1);
+    }
+    // Brass vent grille stripes on motor
+    fctx.fillStyle = "#261a14";
+    fctx.fillRect(4, 9, 6, 2);
+    fctx.fillRect(4, 13, 6, 2);
+    fctx.fillRect(4, 17, 6, 2);
+
+    // Flared brass nozzle shroud (x=12..19, y=1..26)
+    fctx.fillStyle = turbo ? "#54e4ff" : "#1a1018";
+    fctx.fillRect(12, 1, 9, 26);
+    for (let py = 2; py <= 25; py++) {
+      const ny = (py - 13.5) / 12;
+      const lit = Math.max(0, Math.min(1, (lx * 0.3 + ny * ly * 0.6 + 0.55) * intScale));
+      const col = pickDitheredRamp(BRASS_RAMP_RGB, lit, 15, py);
+      fctx.fillStyle = `rgb(${col[0]},${col[1]},${col[2]})`;
+      fctx.fillRect(13, py, 7, 1);
+    }
+    // Dark inner wind tunnel barrel
+    fctx.fillStyle = "#14101c";
+    fctx.fillRect(17, 3, 4, 22);
+
+    // Spinning pixel fan blades at the nozzle mouth (x=19..22)!
+    const speed = turbo ? 36 : 16;
+    const phase = Math.floor(simTime * speed) % 4;
+    const bladeCol = turbo ? "#b8fbff" : "#d8eef8";
+    const bladeHi = turbo ? "#ffffff" : "#90d8f0";
+    fctx.fillStyle = "#283044";
+    fctx.fillRect(19, 12, 3, 4); // Central rotor hub
+    fctx.fillStyle = bladeCol;
+    if (phase === 0) {
+      fctx.fillRect(20, 3, 2, 8);
+      fctx.fillRect(20, 17, 2, 8);
+    } else if (phase === 1) {
+      fctx.fillRect(20, 5, 2, 6);
+      fctx.fillRect(20, 15, 2, 6);
+      fctx.fillStyle = bladeHi;
+      fctx.fillRect(21, 9, 2, 3);
+      fctx.fillRect(21, 16, 2, 3);
+    } else if (phase === 2) {
+      fctx.fillRect(20, 8, 3, 4);
+      fctx.fillRect(20, 16, 3, 4);
+    } else {
+      fctx.fillRect(20, 4, 2, 6);
+      fctx.fillRect(20, 18, 2, 6);
+      fctx.fillStyle = bladeHi;
+      fctx.fillRect(21, 11, 2, 6);
+    }
+
+    ctx.save();
+    ctx.translate(Math.round(x), Math.round(y));
+    ctx.rotate(angle);
+    ctx.drawImage(fanScratch.c, -12, -14);
+    ctx.restore();
+  }
+
+  const fanIconSprite = (() => {
+    const { c, ctx } = makeCanvas(24, 28);
+    drawLitFan(ctx, 12, 14, 0, false, { lx: -0.5, ly: -0.55, lz: 0.66, intensity: 1.0 }, 0);
+    return c;
+  })();
+
+  // =========================================================================
+  // 5L. PAIRED ORANGE & CYAN PIXEL PORTAL GATES (12x40)
+  // =========================================================================
+  function drawLitPortal(ctx, x, y, angle, color, simTime) {
+    const isOrange = color === "orange";
+    const outerCol = isOrange ? "#ff6818" : "#1c8eff";
+    const midCol = isOrange ? "#ffc236" : "#5ae8ff";
+    const hiCol = isOrange ? "#fff6c8" : "#e6feff";
+    const voidCol = isOrange ? "#240a14" : "#081428";
+
+    ctx.save();
+    ctx.translate(Math.round(x), Math.round(y));
+    ctx.rotate(angle);
+
+    // Oval aperture drawn pixel-by-pixel for crisp retro vortex!
+    const rx = 5, ry = 19;
+    for (let py = -ry; py <= ry; py++) {
+      const ny = py / ry;
+      const maxX = Math.sqrt(Math.max(0, 1 - ny * ny)) * rx;
+      const ix = Math.round(maxX);
+      if (ix <= 0) continue;
+      ctx.fillStyle = outerCol;
+      ctx.fillRect(-ix - 1, py, (ix + 1) * 2 + 1, 1);
+      if (ix >= 2) {
+        ctx.fillStyle = midCol;
+        ctx.fillRect(-ix, py, ix * 2 + 1, 1);
+      }
+      if (ix >= 3) {
+        ctx.fillStyle = voidCol;
+        ctx.fillRect(-(ix - 2), py, (ix - 2) * 2 + 1, 1);
+      }
+    }
+
+    // Animated orbiting pixel sparks along the portal rim!
+    for (let k = 0; k < 7; k++) {
+      const a = simTime * (isOrange ? 6.5 : -6.5) + (k / 7) * Math.PI * 2;
+      const sx = Math.round(Math.cos(a) * rx);
+      const sy = Math.round(Math.sin(a) * (ry - 1));
+      ctx.fillStyle = k % 2 === 0 ? hiCol : midCol;
+      ctx.fillRect(sx, sy, 2, 2);
+    }
+
+    // Subtle exit-direction chevron nub on the +X face
+    ctx.fillStyle = hiCol;
+    ctx.fillRect(rx + 2, -2, 1, 5);
+    ctx.fillRect(rx + 3, -1, 1, 3);
+    ctx.fillRect(rx + 4, 0, 1, 1);
+    ctx.restore();
+  }
+
+  // =========================================================================
   // 6. OVERHEAD HANGING WORKSHOP LAMP (34x18, ON & OFF)
   // =========================================================================
   const LAMP_PAL_ON = {
@@ -2076,6 +2459,99 @@ window.Sprites = (() => {
         ctx.rotate(-0.28);
         ctx.drawImage(dominoIconSprite, 0, 0, 10, 32, -4, -11, 8, 22);
         ctx.restore();
+      } else if (icon === "ragdoll") {
+        // Cute 24x24 pixel-art wooden workshop dummy icon!
+        const dummy = [
+          ".........00000..........",
+          "........0344430.........",
+          "........0304030.........",
+          "........0233320.........",
+          ".........00000..........",
+          ".....0000666660000......",
+          "....034306777603430.....",
+          "....023206666602320.....",
+          "....023205565502320.....",
+          "....000008898800000.....",
+          "........0555550.........",
+          "........0000000.........",
+          ".......0340.0340........",
+          ".......0230.0230........",
+          ".......0230.0230........",
+          ".......0110.0110........",
+          ".......0000.0000........",
+        ];
+        const pal = {
+          "0": "#1a1016", "1": "#482a22", "2": "#9c663e", "3": "#c68c58", "4": "#f0c890",
+          "5": "#3e6c8e", "6": "#5c98bc", "7": "#8ec6e0", "8": "#38221c", "9": "#f2c64c",
+        };
+        for (let y = 0; y < dummy.length; y++) {
+          for (let x = 0; x < dummy[y].length; x++) {
+            const c = pal[dummy[y][x]];
+            if (c) { ctx.fillStyle = c; ctx.fillRect(x, y + 3, 1, 1); }
+          }
+        }
+      } else if (icon === "slime") {
+        ctx.drawImage(slimeIconSprite, 0, 0, 26, 26, 1, 1, 22, 22);
+      } else if (icon === "fan") {
+        ctx.drawImage(fanIconSprite, 0, 0, 24, 28, 1, 0, 22, 24);
+      } else if (icon === "portal") {
+        // Paired Orange & Cyan glowing pixel portals side-by-side!
+        drawLitPortal(ctx, 7, 12, 0, "orange", 0.4);
+        ctx.save();
+        ctx.scale(0.55, 0.55);
+        ctx.clearRect(0, 0, 44, 44);
+        drawLitPortal(ctx, 13, 22, 0, "orange", 0.3);
+        drawLitPortal(ctx, 31, 22, Math.PI, "cyan", 0.3);
+        ctx.restore();
+      } else if (icon === "freeze") {
+        // Crisp 24x24 pixel-art frosty ice snowflake crystal!
+        const flake = [
+          "...........44...........",
+          "..........3443..........",
+          "......3....33....3......",
+          ".....343...33...343.....",
+          "......343.2442.343......",
+          ".......3423443243.......",
+          "...33...23444432...33...",
+          "..34432234455443223443..",
+          "..34444445555554444443..",
+          "..34432234455443223443..",
+          "...33...23444432...33...",
+          ".......3423443243.......",
+          "......343.2442.343......",
+          ".....343...33...343.....",
+          "......3....33....3......",
+          "..........3443..........",
+          "...........44...........",
+        ];
+        const pal = { "2": "#3688d6", "3": "#78e2ff", "4": "#cef8ff", "5": "#ffffff" };
+        for (let y = 0; y < flake.length; y++) {
+          for (let x = 0; x < flake[y].length; x++) {
+            const c = pal[flake[y][x]];
+            if (c) { ctx.fillStyle = c; ctx.fillRect(x, y + 3, 1, 1); }
+          }
+        }
+      } else if (icon === "laser") {
+        // Crisp 24x24 pixel-art ruby laser emitter shooting a bright beam!
+        ctx.fillStyle = "#18101c";
+        ctx.fillRect(2, 13, 9, 9);
+        ctx.fillStyle = "#6c7692";
+        ctx.fillRect(3, 14, 7, 7);
+        ctx.fillStyle = "#c8d4e8";
+        ctx.fillRect(3, 14, 7, 2);
+        ctx.fillStyle = "#ff2442";
+        ctx.fillRect(8, 15, 3, 3);
+        // Diagonal glowing ruby beam up-right
+        for (let i = 0; i < 13; i++) {
+          const bx = 10 + i;
+          const by = 15 - i;
+          ctx.fillStyle = "#ff2048";
+          ctx.fillRect(bx - 1, by, 3, 3);
+          ctx.fillStyle = "#ff98a8";
+          ctx.fillRect(bx, by + 1, 2, 1);
+          ctx.fillStyle = "#ffffff";
+          ctx.fillRect(bx, by + 1, 1, 1);
+        }
       } else if (icon === "blackhole") {
         // Swirling cosmic purple/magenta/white pixel-art Black Hole singularity!
         const bh = [
@@ -2151,6 +2627,10 @@ window.Sprites = (() => {
     drawLitMagnet,
     drawLitBalloon,
     drawLitDomino,
+    drawLitSlime,
+    drawLitRagdollPart,
+    drawLitFan,
+    drawLitPortal,
     drawDitheredBall,
     lampOnSprite,
     lampOffSprite,

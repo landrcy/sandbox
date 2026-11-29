@@ -46,6 +46,16 @@
               <span>Domino</span>
               <kbd>D</kbd>
             </button>
+            <button class="tool-btn" data-tool="ragdoll" title="Articulated 6-part pixel physics dummy — grab any limb, fling through portals, launch with springs &amp; TNT! (H)">
+              <canvas class="tool-icon" width="24" height="24" data-icon="ragdoll"></canvas>
+              <span>Dummy</span>
+              <kbd>H</kbd>
+            </button>
+            <button class="tool-btn" data-tool="slime" title="Jiggly translucent Slime cube — super bouncy, cushions fragile Pots &amp; Glass, splits into Mini-Slimes when zapped/blasted! (S)">
+              <canvas class="tool-icon" width="24" height="24" data-icon="slime"></canvas>
+              <span>Slime</span>
+              <kbd>S</kbd>
+            </button>
           </div>
           <div class="swatch-group" id="ball-swatches" title="Ball &amp; Balloon color">
             <span class="swatch-label">COLOR</span>
@@ -108,6 +118,16 @@
               <span>Spring</span>
               <kbd>8</kbd>
             </button>
+            <button class="tool-btn" data-tool="fan" title="Placeable wind-tunnel Fan — click &amp; drag (or scroll wheel) to aim! Zap with Lightning for Turbo mode, F to unpin! (X)">
+              <canvas class="tool-icon" width="24" height="24" data-icon="fan"></canvas>
+              <span>Fan</span>
+              <kbd>X</kbd>
+            </button>
+            <button class="tool-btn" data-tool="portal" title="Paired Orange &amp; Cyan Portals — click &amp; drag (or scroll wheel) to aim exit direction! Preserves full momentum! (O)">
+              <canvas class="tool-icon" width="24" height="24" data-icon="portal"></canvas>
+              <span>Portal</span>
+              <kbd>O</kbd>
+            </button>
           </div>
         </div>
 
@@ -144,6 +164,16 @@
               <canvas class="tool-icon" width="24" height="24" data-icon="blackhole"></canvas>
               <span>Black Hole</span>
               <kbd>V</kbd>
+            </button>
+            <button class="tool-btn" data-tool="freeze" title="Left-click: Freeze Ray turns real Water into solid Ice blocks, chills objects &amp; extinguishes fire · Right-click: Blizzard burst! (Z)">
+              <canvas class="tool-icon" width="24" height="24" data-icon="freeze"></canvas>
+              <span>Freeze</span>
+              <kbd>Z</kbd>
+            </button>
+            <button class="tool-btn" data-tool="laser" title="Click &amp; drag to sweep a continuous ruby Laser beam! Reflects off Glass &amp; Ice, burns crates, boils water &amp; lights TNT! (A)">
+              <canvas class="tool-icon" width="24" height="24" data-icon="laser"></canvas>
+              <span>Laser</span>
+              <kbd>A</kbd>
             </button>
           </div>
         </div>
@@ -186,7 +216,7 @@
     <main id="stage-wrap">
       <canvas id="game"></canvas>
       <div id="hint-banner">
-        CLICK to place &amp; fling · <kbd>T</kbd> TNT · <kbd>C</kbd> Glass · <kbd>I</kbd> Ice · <kbd>N</kbd> Magnet · <kbd>B</kbd> Balloon · <kbd>D</kbd> Domino · <kbd>V</kbd> Black Hole · <kbd>L</kbd> lamp
+        CLICK to place &amp; fling · <kbd>H</kbd> Dummy · <kbd>S</kbd> Slime · <kbd>X</kbd> Fan · <kbd>O</kbd> Portal · <kbd>Z</kbd> Freeze · <kbd>A</kbd> Laser · <kbd>F</kbd> pin
       </div>
     </main>
   </div>

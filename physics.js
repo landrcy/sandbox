@@ -125,6 +125,13 @@ window.Physics = (() => {
       pipSeed: opts.pipSeed !== undefined ? opts.pipSeed : Math.floor(Math.random() * 4),
       fuseTimer: opts.fuseTimer || 0,
       magBoostTimer: 0,
+      fanTurboTimer: 0,
+      frozenTimer: 0,
+      portalCooldown: 0,
+      portalColor: opts.portalColor || null,
+      isSensor: !!opts.isSensor,
+      isMini: !!opts.isMini,
+      ragdollId: opts.ragdollId || 0,
       meltAccum: 0,
       dead: false,
     };
@@ -409,10 +416,14 @@ window.Physics = (() => {
       onFireExplosion: null, // Callback (x, y) when a Fire Pot explodes!
       onTNTExplosion: null,  // Callback (x, y) when TNT detonates!
       onIceMelt: null,       // Callback (x, y) -> drips real water into Eulerian water grid!
+      onFanBlow: null,       // Callback (fan, dirX, dirY, len, turbo, dt) for water/fire/streaks!
+      onPortalTeleport: null,// Callback (ex1, ey1, ex2, ey2, exitColor) for sparks & SFX!
       isWaterAt: null,       // Callback (x, y) -> boolean (water blocks fire!)
       onSteam: null,         // Callback (x, y) -> emit steam puff!
       magnetLinks: [],       // Active magnet->metal pull lines for rendering
+      joints: [],            // Revolute pin joints (for Ragdoll Dummies!)
     };
+    let nextRagdollId = 1;
 
     // Unlimited broken shards/parts (NEVER capped or deleted early!)
     function pushShardParticle(p) {
@@ -421,6 +432,17 @@ window.Physics = (() => {
 
     function wakeBody(b) {
       if (!b || b.invMass === 0) return;
+      if (b.ragdollId) {
+        const rid = b.ragdollId;
+        for (let i = 0; i < world.bodies.length; i++) {
+          const part = world.bodies[i];
+          if (part.ragdollId === rid && part.invMass > 0) {
+            part.sleeping = false;
+            part.sleepTimer = 0;
+          }
+        }
+        return;
+      }
       b.sleeping = false;
       b.sleepTimer = 0;
     }
@@ -486,9 +508,108 @@ window.Physics = (() => {
     }
 
     function removeBody(b) {
-      b.dead = true;
+      if (b.ragdollId) {
+        const rid = b.ragdollId;
+        for (const p of world.bodies) {
+          if (p.ragdollId === rid) p.dead = true;
+        }
+        world.joints = world.joints.filter((j) => j.ragdollId !== rid);
+      } else {
+        b.dead = true;
+      }
       wakeNear(b.x, b.y, Math.max(b.w || 28, b.h || 28, (b.r || 12) * 2) + 46);
       world.bodies = world.bodies.filter((x) => x !== b && !x.dead);
+    }
+
+    function spawnRagdoll(x, y) {
+      const rid = nextRagdollId++;
+      const head = addBody({ type: "rag_head", shape: "circle", x, y: y - 16, r: 6.5, mass: 0.72, restitution: 0.22, friction: 0.65, ragdollId: rid });
+      const torso = addBody({ type: "rag_torso", shape: "box", x, y: y - 2, w: 10, h: 15, mass: 1.85, restitution: 0.14, friction: 0.72, ragdollId: rid });
+      const armL = addBody({ type: "rag_arm", shape: "box", x: x - 7.5, y: y - 3, w: 5, h: 12, mass: 0.42, restitution: 0.16, friction: 0.65, ragdollId: rid });
+      const armR = addBody({ type: "rag_arm", shape: "box", x: x + 7.5, y: y - 3, w: 5, h: 12, mass: 0.42, restitution: 0.16, friction: 0.65, ragdollId: rid });
+      const legL = addBody({ type: "rag_leg", shape: "box", x: x - 3.2, y: y + 11.5, w: 5, h: 13, mass: 0.55, restitution: 0.14, friction: 0.75, ragdollId: rid });
+      const legR = addBody({ type: "rag_leg", shape: "box", x: x + 3.2, y: y + 11.5, w: 5, h: 13, mass: 0.55, restitution: 0.14, friction: 0.75, ragdollId: rid });
+
+      world.joints.push(
+        { a: torso, b: head, laX: 0, laY: -7.5, lbX: 0, lbY: 5.5, ragdollId: rid },
+        { a: torso, b: armL, laX: -5, laY: -5.5, lbX: 0, lbY: -4.5, ragdollId: rid },
+        { a: torso, b: armR, laX: 5, laY: -5.5, lbX: 0, lbY: -4.5, ragdollId: rid },
+        { a: torso, b: legL, laX: -3, laY: 7.5, lbX: 0, lbY: -5.5, ragdollId: rid },
+        { a: torso, b: legR, laX: 3, laY: 7.5, lbX: 0, lbY: -5.5, ragdollId: rid }
+      );
+      return torso;
+    }
+
+    function splitSlime(slime) {
+      if (!slime || slime.dead || slime.type !== "slime" || slime.isMini) return false;
+      slime.dead = true;
+      world.smashedCount += 1;
+      wakeNear(slime.x, slime.y, 56);
+      const baseVx = slime.preVx || slime.vx || 0;
+      const baseVy = slime.preVy || slime.vy || 0;
+      for (const side of [-1, 1]) {
+        const mini = addBody({
+          type: "slime",
+          shape: "box",
+          x: slime.x + side * 8,
+          y: slime.y - 2,
+          w: 16,
+          h: 16,
+          mass: 0.75,
+          restitution: 0.96,
+          friction: 0.42,
+          isMini: true,
+          vx: baseVx + side * (75 + Math.random() * 45),
+          vy: baseVy - 85 - Math.random() * 45,
+          omega: (Math.random() - 0.5) * 8,
+        });
+        mini.squashX = 1.28;
+        mini.squashY = 0.76;
+      }
+      for (let k = 0; k < 10; k++) {
+        const a = Math.random() * Math.PI * 2;
+        const spd = 45 + Math.random() * 90;
+        world.particles.push({
+          kind: "rubber_pop",
+          color: "lime",
+          x: slime.x + Math.cos(a) * 5,
+          y: slime.y + Math.sin(a) * 5,
+          vx: baseVx * 0.4 + Math.cos(a) * spd,
+          vy: baseVy * 0.4 + Math.sin(a) * spd - 30,
+          life: 0.35 + Math.random() * 0.35,
+          maxLife: 0.70,
+          size: Math.random() < 0.45 ? 2 : 1,
+        });
+      }
+      Sfx.play("bounce", 0.65, 0.74 + Math.random() * 0.14);
+      if (world.onSmash) world.onSmash(world.smashedCount);
+      return true;
+    }
+
+    function extinguishBody(b) {
+      if (!b || b.dead) return;
+      if (b.type === "crate" && b.woodState && b.burningCount > 0) {
+        const st = b.woodState;
+        for (let i = 0; i < st.length; i++) {
+          if (st[i] === 1) st[i] = 2;
+        }
+        b.burningCount = 0;
+        b.onFire = false;
+        b.woodVersion = (b.woodVersion || 0) + 1;
+        if (world.onSteam) world.onSteam(b.x, b.y - 6);
+      } else if (b.type === "firepot" && b.onFire) {
+        b.onFire = false;
+        if (world.onSteam) world.onSteam(b.x, b.y - 8);
+      } else if (b.type === "tnt" && b.fuseTimer > 0) {
+        b.fuseTimer = 0;
+        if (world.onSteam) world.onSteam(b.x, b.y - 12);
+      }
+    }
+
+    function freezeBody(b, dur = 4.5) {
+      if (!b || b.dead || b.type === "portal") return;
+      extinguishBody(b);
+      b.frozenTimer = Math.max(b.frozenTimer || 0, dur);
     }
 
     // Ignite ONE exact pixel on a wooden crate from a world coordinate (blocked by water & wet wood!)
@@ -1526,6 +1647,8 @@ window.Physics = (() => {
           igniteTNT(b, 0.11 + (dist / blastR) * 0.14);
         } else if (b.type === "balloon") {
           popBalloon(b);
+        } else if (b.type === "slime") {
+          splitSlime(b);
         } else if (b.type === "pot" || b.type === "firepot") {
           damagePot(b, 380 * falloff + 140, 420 * falloff, nx, ny, false);
         } else if (b.type === "glass") {
@@ -1569,12 +1692,12 @@ window.Physics = (() => {
     }
 
     function triggerBallSquash(ball, nx, ny, impactSpeed) {
-      if (ball.type !== "ball") return;
-      const strength = Math.min(0.38, impactSpeed / 560);
+      if (ball.type !== "ball" && ball.type !== "slime") return;
+      const strength = Math.min(0.42, impactSpeed / (ball.type === "slime" ? 420 : 560));
       if (strength < 0.05) return;
       ball.squashAngle = Math.atan2(ny, nx);
-      ball.squashX = Math.max(0.64, 1 - strength);
-      ball.squashY = Math.min(1.42, 1 / ball.squashX);
+      ball.squashX = Math.max(0.62, 1 - strength);
+      ball.squashY = Math.min(1.45, 1 / ball.squashX);
     }
 
     function applyFireImpulse(px, py, pvx, pvy, radius, strength, dt) {
@@ -1828,20 +1951,28 @@ window.Physics = (() => {
       const aHitsStatic = b.invMass === 0;
       const bHitsStatic = a.invMass === 0;
 
-      if (a.type === "pot" || a.type === "firepot") damagePot(a, totalImpulse, impactSpeed, -nx, -ny, aHitsStatic);
-      if (b.type === "pot" || b.type === "firepot") damagePot(b, totalImpulse, impactSpeed, nx, ny, bHitsStatic);
-      if (a.type === "crate") damageCrate(a, totalImpulse, impactSpeed, cx, cy, -nx, -ny, aHitsStatic);
-      if (b.type === "crate") damageCrate(b, totalImpulse, impactSpeed, cx, cy, nx, ny, bHitsStatic);
-      if (a.type === "rock") damageRock(a, totalImpulse, impactSpeed, -nx, -ny, aHitsStatic);
-      if (b.type === "rock") damageRock(b, totalImpulse, impactSpeed, nx, ny, bHitsStatic);
-      if (a.type === "glass") damageGlass(a, totalImpulse, impactSpeed, -nx, -ny, aHitsStatic);
-      if (b.type === "glass") damageGlass(b, totalImpulse, impactSpeed, nx, ny, bHitsStatic);
-      if (a.type === "ice") damageIce(a, totalImpulse, impactSpeed, -nx, -ny, aHitsStatic);
-      if (b.type === "ice") damageIce(b, totalImpulse, impactSpeed, nx, ny, bHitsStatic);
-      if (a.type === "tnt" && totalImpulse >= 420) detonateTNT(a);
-      if (b.type === "tnt" && totalImpulse >= 420) detonateTNT(b);
-      if (a.type === "balloon" && (impactSpeed > 265 || totalImpulse > 180)) popBalloon(a);
-      if (b.type === "balloon" && (impactSpeed > 265 || totalImpulse > 180)) popBalloon(b);
+      const cushioned = a.type === "slime" || b.type === "slime";
+      if (cushioned) {
+        const vol = impactVol(impactSpeed, 42, 380, 0.58);
+        if (vol > 0.02) Sfx.play("bounce", vol, 0.68 + Math.random() * 0.16);
+      }
+
+      if (!cushioned) {
+        if (a.type === "pot" || a.type === "firepot") damagePot(a, totalImpulse, impactSpeed, -nx, -ny, aHitsStatic);
+        if (b.type === "pot" || b.type === "firepot") damagePot(b, totalImpulse, impactSpeed, nx, ny, bHitsStatic);
+        if (a.type === "crate") damageCrate(a, totalImpulse, impactSpeed, cx, cy, -nx, -ny, aHitsStatic);
+        if (b.type === "crate") damageCrate(b, totalImpulse, impactSpeed, cx, cy, nx, ny, bHitsStatic);
+        if (a.type === "rock") damageRock(a, totalImpulse, impactSpeed, -nx, -ny, aHitsStatic);
+        if (b.type === "rock") damageRock(b, totalImpulse, impactSpeed, nx, ny, bHitsStatic);
+        if (a.type === "glass") damageGlass(a, totalImpulse, impactSpeed, -nx, -ny, aHitsStatic);
+        if (b.type === "glass") damageGlass(b, totalImpulse, impactSpeed, nx, ny, bHitsStatic);
+        if (a.type === "ice") damageIce(a, totalImpulse, impactSpeed, -nx, -ny, aHitsStatic);
+        if (b.type === "ice") damageIce(b, totalImpulse, impactSpeed, nx, ny, bHitsStatic);
+        if (a.type === "tnt" && totalImpulse >= 420) detonateTNT(a);
+        if (b.type === "tnt" && totalImpulse >= 420) detonateTNT(b);
+        if (a.type === "balloon" && (impactSpeed > 265 || totalImpulse > 180)) popBalloon(a);
+        if (b.type === "balloon" && (impactSpeed > 265 || totalImpulse > 180)) popBalloon(b);
+      }
 
       const hasIron = a.type === "iron" || b.type === "iron" || a.type === "magnet" || b.type === "magnet";
       const hasRock = a.type === "rock" || b.type === "rock";
@@ -1899,8 +2030,8 @@ window.Physics = (() => {
         else if (a.type === "ice") meltIce(a, 14);
       }
 
-      if (a.type === "ball") triggerBallSquash(a, nx, ny, impactSpeed);
-      if (b.type === "ball") triggerBallSquash(b, -nx, -ny, impactSpeed);
+      if (a.type === "ball" || a.type === "slime") triggerBallSquash(a, nx, ny, impactSpeed);
+      if (b.type === "ball" || b.type === "slime") triggerBallSquash(b, -nx, -ny, impactSpeed);
 
       playPairImpactAudio(a, b, impactSpeed, totalImpulse, nx, ny, contacts);
     }
@@ -2177,7 +2308,7 @@ window.Physics = (() => {
         const pairManifolds = [];
         for (let i = 0; i < n; i++) {
           const a = bodies[i];
-          if (a.dead) continue;
+          if (a.dead || a.isSensor) continue;
           const aInactive = a.invMass === 0 || a.sleeping;
 
           stampCounter++;
@@ -2204,7 +2335,8 @@ window.Physics = (() => {
                 pairStamp[j] = curStamp;
 
                 const b = bodies[j];
-                if (b.dead) continue;
+                if (b.dead || b.isSensor) continue;
+                if (a.ragdollId && a.ragdollId === b.ragdollId) continue;
                 const bInactive = b.invMass === 0 || b.sleeping;
                 if (aInactive && bInactive) continue;
 
@@ -2237,10 +2369,12 @@ window.Physics = (() => {
                   }
                   if (m.ny < -0.45) bodyB.grounded = true;
                   else if (m.ny > 0.45) bodyA.grounded = true;
+                  const fricA = bodyA.frozenTimer > 0 ? 0.03 : bodyA.friction;
+                  const fricB = bodyB.frozenTimer > 0 ? 0.03 : bodyB.friction;
                   pairManifolds.push({
                     a: bodyA, b: bodyB, nx: m.nx, ny: m.ny, contacts: m.contacts,
                     e: maxImpact < 46 ? 0 : Math.max(bodyA.restitution, bodyB.restitution),
-                    mu: Math.sqrt(bodyA.friction * bodyB.friction),
+                    mu: Math.sqrt(fricA * fricB),
                     preImpact: maxImpact,
                   });
                 }
@@ -2348,7 +2482,7 @@ window.Physics = (() => {
               const kT = b.invMass + rCrossT * rCrossT * b.invInertia;
 
               let dJt = -vt / kT;
-              const maxT = b.friction * cp.jN;
+              const maxT = (b.frozenTimer > 0 ? 0.03 : b.friction) * cp.jN;
               const oldJt = cp.jT;
               cp.jT = Math.max(-maxT, Math.min(maxT, oldJt + dJt));
               dJt = cp.jT - oldJt;
@@ -2357,6 +2491,51 @@ window.Physics = (() => {
               b.vy += dJt * ty * b.invMass;
               b.omega += (rx * (dJt * ty) - ry * (dJt * tx)) * b.invInertia;
             }
+          }
+
+          // Revolute pin-joint solver (keeps Ragdoll limbs smoothly articulated!)
+          for (let ji = 0; ji < world.joints.length; ji++) {
+            const jt = world.joints[ji];
+            const a = jt.a;
+            const b = jt.b;
+            if (a.dead || b.dead) continue;
+            const aInvM = a.sleeping ? 0 : a.invMass;
+            const bInvM = b.sleeping ? 0 : b.invMass;
+            const aInvI = a.sleeping ? 0 : a.invInertia;
+            const bInvI = b.sleeping ? 0 : b.invInertia;
+            if (aInvM + bInvM === 0) continue;
+
+            const ca = Math.cos(a.angle), sa = Math.sin(a.angle);
+            const cb = Math.cos(b.angle), sb = Math.sin(b.angle);
+            const rAx = jt.laX * ca - jt.laY * sa;
+            const rAy = jt.laX * sa + jt.laY * ca;
+            const rBx = jt.lbX * cb - jt.lbY * sb;
+            const rBy = jt.lbX * sb + jt.lbY * cb;
+
+            const errX = (b.x + rBx) - (a.x + rAx);
+            const errY = (b.y + rBy) - (a.y + rAy);
+            const biasX = (0.28 / sdt) * errX;
+            const biasY = (0.28 / sdt) * errY;
+
+            // Solve X axis pin impulse
+            const rvx = (b.vx - b.omega * rBy) - (a.vx - a.omega * rAy);
+            const kX = aInvM + bInvM + rAy * rAy * aInvI + rBy * rBy * bInvI;
+            const jx = kX > 0 ? -(rvx + biasX) / kX : 0;
+            a.vx -= jx * aInvM; a.omega += rAy * jx * aInvI;
+            b.vx += jx * bInvM; b.omega -= rBy * jx * bInvI;
+
+            // Solve Y axis pin impulse
+            const rvy = (b.vy + b.omega * rBx) - (a.vy + a.omega * rAx);
+            const kY = aInvM + bInvM + rAx * rAx * aInvI + rBx * rBx * bInvI;
+            const jy = kY > 0 ? -(rvy + biasY) / kY : 0;
+            a.vy -= jy * aInvM; a.omega -= rAx * jy * aInvI;
+            b.vy += jy * bInvM; b.omega += rBx * jy * bInvI;
+
+            // Gentle angular joint damping so limbs swing naturally like a wooden toy figure
+            const relW = b.omega - a.omega;
+            const jw = relW * 0.06;
+            a.omega += jw * (aInvI / Math.max(1e-6, aInvI + bInvI));
+            b.omega -= jw * (bInvI / Math.max(1e-6, aInvI + bInvI));
           }
         }
 
@@ -2400,10 +2579,13 @@ window.Physics = (() => {
           const cx = wm.contacts.length > 0 ? wm.contacts[0].x : b.x;
           const cy = wm.contacts.length > 0 ? wm.contacts[0].y : b.y;
 
-          if (b.type === "ball") {
+          if (b.type === "ball" || b.type === "slime") {
             triggerBallSquash(b, -wm.nx, -wm.ny, wm.preImpact);
-            const vol = impactVol(wm.preImpact, 55, 440, 0.65);
-            if (vol > 0.02) Sfx.play("bounce", vol, 0.90 + Math.random() * 0.18);
+            const vol = impactVol(wm.preImpact, 52, 420, b.type === "slime" ? 0.56 : 0.65);
+            if (vol > 0.02) Sfx.play("bounce", vol, (b.type === "slime" ? 0.68 : 0.90) + Math.random() * 0.18);
+          } else if (b.type === "rag_head" || b.type === "rag_torso" || b.type === "rag_arm" || b.type === "rag_leg") {
+            const vol = impactVol(wm.preImpact, 65, 380, 0.36);
+            if (vol > 0.02) Sfx.play("wood", vol, 1.15 + Math.random() * 0.22);
           } else if (b.type === "pot" || b.type === "firepot") {
             damagePot(b, totalJ, wm.preImpact, wm.nx, wm.ny, true);
           } else if (b.type === "rock") {
@@ -2445,12 +2627,12 @@ window.Physics = (() => {
         const b = world.bodies[i];
         if (b.dead) continue;
 
-        if (b.type === "ball") {
+        if (b.type === "ball" || b.type === "slime") {
           const spd = Math.hypot(b.vx, b.vy);
           const airStretch = Math.min(0.18, Math.max(0, (spd - 140) / 1400));
           const targetSX = 1 + airStretch;
           const targetSY = 1 / targetSX;
-          const relax = 1 - Math.exp(-16 * dt);
+          const relax = 1 - Math.exp(-(b.type === "slime" ? 11 : 16) * dt);
           b.squashX += (targetSX - b.squashX) * relax;
           b.squashY += (targetSY - b.squashY) * relax;
           if (airStretch > 0.04 && Math.abs(b.squashX - 1) < 0.22) {
@@ -2463,6 +2645,15 @@ window.Physics = (() => {
         }
         if (b.magBoostTimer > 0) {
           b.magBoostTimer = Math.max(0, b.magBoostTimer - dt);
+        }
+        if (b.fanTurboTimer > 0) {
+          b.fanTurboTimer = Math.max(0, b.fanTurboTimer - dt);
+        }
+        if (b.frozenTimer > 0) {
+          b.frozenTimer = Math.max(0, b.frozenTimer - dt);
+        }
+        if (b.portalCooldown > 0) {
+          b.portalCooldown = Math.max(0, b.portalCooldown - dt);
         }
 
         // Lit TNT fuse countdown (water extinguishes the fuse with steam!)
@@ -2539,6 +2730,7 @@ window.Physics = (() => {
             b.springTimer <= 0 &&
             (b.fuseTimer || 0) <= 0 &&
             (b.magBoostTimer || 0) <= 0 &&
+            b.type !== "fan" &&
             (b.burningCount || 0) === 0 &&
             dispX < 0.22 &&
             dispY < 0.22 &&
@@ -2645,8 +2837,178 @@ window.Physics = (() => {
         }
       }
 
+      // Placeable Mechanical Fans: continuous directional wind tunnel + Turbo Overdrive!
+      for (let i = 0; i < world.bodies.length; i++) {
+        const fan = world.bodies[i];
+        if (fan.dead || fan.type !== "fan") continue;
+        const turbo = fan.fanTurboTimer > 0;
+        const dirX = Math.cos(fan.angle);
+        const dirY = Math.sin(fan.angle);
+        const perpX = -dirY;
+        const perpY = dirX;
+        const len = turbo ? 215 : 158;
+        const halfW = turbo ? 30 : 24;
+        const power = turbo ? 1320 : 760;
+
+        // If unpinned, Fan gets lively rocket recoil thrust!
+        if (!fan.pinned && fan.invMass > 0) {
+          wakeBody(fan);
+          fan.vx -= dirX * (turbo ? 240 : 120) * dt;
+          fan.vy -= dirY * (turbo ? 240 : 120) * dt;
+        }
+
+        for (let j = 0; j < world.bodies.length; j++) {
+          const other = world.bodies[j];
+          if (other === fan || other.dead || other.invMass === 0 || other.pinned || other.isSensor) continue;
+          const dx = other.x - fan.x;
+          const dy = other.y - fan.y;
+          const along = dx * dirX + dy * dirY;
+          if (along < 8 || along > len) continue;
+          const across = Math.abs(dx * perpX + dy * perpY);
+          const br = other.shape === "circle" ? other.r : Math.max(other.w, other.h) * 0.45;
+          if (across > halfW + br) continue;
+          const fall = (1 - along / len) * (1 - Math.max(0, across - halfW * 0.4) / (halfW + br));
+          if (fall <= 0) continue;
+          wakeBody(other);
+          const mScale = Math.min(1.4, 0.35 + other.invMass * 1.1);
+          other.vx += dirX * power * fall * mScale * dt;
+          other.vy += dirY * power * fall * mScale * dt;
+          other.omega += ((dx * dirY - dy * dirX) * 0.03) * fall * dt;
+        }
+
+        for (const p of world.particles) {
+          if (p.kind !== "shard" && p.kind !== "dust_chip" && p.kind !== "rubber_pop" && p.kind !== "fire_spark") continue;
+          const dx = p.x - fan.x;
+          const dy = p.y - fan.y;
+          const along = dx * dirX + dy * dirY;
+          if (along < 6 || along > len) continue;
+          const across = Math.abs(dx * perpX + dy * perpY);
+          if (across > halfW + 8) continue;
+          const fall = 1 - along / len;
+          if (p.kind === "shard") p.settled = false;
+          p.vx += dirX * power * 0.85 * fall * dt;
+          p.vy += dirY * power * 0.85 * fall * dt;
+        }
+
+        if (world.onFanBlow) world.onFanBlow(fan, dirX, dirY, len, turbo, dt);
+      }
+
+      // Paired Orange <-> Cyan Portals: true momentum-preserving teleportation!
+      let orangePortal = null;
+      let cyanPortal = null;
+      for (let i = 0; i < world.bodies.length; i++) {
+        const b = world.bodies[i];
+        if (b.dead || b.type !== "portal") continue;
+        if (b.portalColor === "orange") orangePortal = b;
+        else if (b.portalColor === "cyan") cyanPortal = b;
+      }
+      if (orangePortal && cyanPortal) {
+        const pairs = [[orangePortal, cyanPortal], [cyanPortal, orangePortal]];
+        const teleportedRagdolls = new Set();
+
+        for (let i = 0; i < world.bodies.length; i++) {
+          const b = world.bodies[i];
+          if (b.dead || b.invMass === 0 || b.pinned || b.isSensor || b.portalCooldown > 0) continue;
+          if (b.ragdollId && teleportedRagdolls.has(b.ragdollId)) continue;
+
+          for (let pIdx = 0; pIdx < 2; pIdx++) {
+            const entry = pairs[pIdx][0];
+            const exit = pairs[pIdx][1];
+            const dx = b.x - entry.x;
+            const dy = b.y - entry.y;
+            const ec = Math.cos(-entry.angle);
+            const es = Math.sin(-entry.angle);
+            const lx = dx * ec - dy * es;
+            const ly = dx * es + dy * ec;
+            if (Math.abs(lx) > 12 || Math.abs(ly) > 20) continue;
+
+            const inNx = Math.cos(entry.angle);
+            const inNy = Math.sin(entry.angle);
+            const outNx = Math.cos(exit.angle);
+            const outNy = Math.sin(exit.angle);
+            const outTx = -outNy;
+            const outTy = outNx;
+            const inTx = -inNy;
+            const inTy = inNx;
+
+            const speed = Math.hypot(b.vx, b.vy);
+            const inVn = -(b.vx * inNx + b.vy * inNy);
+            const inVt = b.vx * inTx + b.vy * inTy;
+            const outVn = Math.max(145, Math.min(820, Math.max(Math.abs(inVn), speed * 0.88)));
+            const outVt = Math.max(-360, Math.min(360, -inVt * 0.75));
+            const newVx = outNx * outVn + outTx * outVt;
+            const newVy = outNy * outVn + outTy * outVt;
+            const dAng = exit.angle - (entry.angle + Math.PI);
+            const dc = Math.cos(dAng);
+            const ds = Math.sin(dAng);
+            const exitOff = (b.shape === "circle" ? b.r : Math.max(b.w, b.h) * 0.5) + 12;
+
+            if (b.ragdollId) {
+              const rid = b.ragdollId;
+              teleportedRagdolls.add(rid);
+              const pivotX = b.x;
+              const pivotY = b.y;
+              const baseNewX = exit.x + outNx * (exitOff + 6);
+              const baseNewY = exit.y + outNy * (exitOff + 6);
+              for (const part of world.bodies) {
+                if (part.ragdollId !== rid || part.dead) continue;
+                const rx = part.x - pivotX;
+                const ry = part.y - pivotY;
+                part.x = Math.max(12, Math.min(world.width - 12, baseNewX + (rx * dc - ry * ds)));
+                part.y = Math.max(12, Math.min(world.floorY - 8, baseNewY + (rx * ds + ry * dc)));
+                part.angle += dAng;
+                part.vx = newVx;
+                part.vy = newVy;
+                part.preVx = newVx;
+                part.preVy = newVy;
+                part.portalCooldown = 0.28;
+                wakeBody(part);
+              }
+            } else {
+              b.x = Math.max(12, Math.min(world.width - 12, exit.x + outNx * exitOff + outTx * Math.max(-10, Math.min(10, -ly * 0.5))));
+              b.y = Math.max(12, Math.min(world.floorY - 8, exit.y + outNy * exitOff + outTy * Math.max(-10, Math.min(10, -ly * 0.5))));
+              b.angle += dAng;
+              b.vx = newVx;
+              b.vy = newVy;
+              b.preVx = newVx;
+              b.preVy = newVy;
+              b.portalCooldown = 0.24;
+              wakeBody(b);
+            }
+            if (world.onPortalTeleport) world.onPortalTeleport(entry.x, entry.y, exit.x, exit.y, exit.portalColor);
+            break;
+          }
+        }
+
+        // Shards can fly through Portals too!
+        for (const p of world.particles) {
+          if (p.kind !== "shard" || (p.portalCd || 0) > 0) {
+            if (p.portalCd > 0) p.portalCd -= dt;
+            continue;
+          }
+          for (let pIdx = 0; pIdx < 2; pIdx++) {
+            const entry = pairs[pIdx][0];
+            const exit = pairs[pIdx][1];
+            const dx = p.x - entry.x;
+            const dy = p.y - entry.y;
+            const ec = Math.cos(-entry.angle), es = Math.sin(-entry.angle);
+            if (Math.abs(dx * ec - dy * es) > 10 || Math.abs(dx * es + dy * ec) > 18) continue;
+            const outNx = Math.cos(exit.angle), outNy = Math.sin(exit.angle);
+            const spd = Math.max(130, Math.hypot(p.vx, p.vy));
+            p.x = exit.x + outNx * 14;
+            p.y = exit.y + outNy * 14;
+            p.vx = outNx * spd;
+            p.vy = outNy * spd;
+            p.settled = false;
+            p.portalCd = 0.25;
+            break;
+          }
+        }
+      }
+
       if (world.bodies.some((b) => b.dead)) {
         world.bodies = world.bodies.filter((b) => !b.dead);
+        world.joints = world.joints.filter((j) => !j.a.dead && !j.b.dead);
       }
 
       // Step split pot shards (including FLAMING shards from broken Fire Pots!) & fire sparks
@@ -2745,6 +3107,12 @@ window.Physics = (() => {
           if (p.y > world.floorY - 1) { p.y = world.floorY - 1; p.vy = -Math.abs(p.vy) * 0.55; }
           if (p.x < 7) { p.x = 7; p.vx = Math.abs(p.vx) * 0.55; }
           if (p.x > world.width - 7) { p.x = world.width - 7; p.vx = -Math.abs(p.vx) * 0.55; }
+        } else if (p.kind === "frost_flake") {
+          const fDrag = Math.pow(0.92, dt * 60);
+          p.vx = p.vx * fDrag + Math.sin(p.life * 16 + p.y) * 14 * dt;
+          p.vy = p.vy * fDrag + 22 * dt;
+          p.x += p.vx * dt;
+          p.y += p.vy * dt;
         } else if (p.kind === "dust_chip" || p.kind === "rubber_pop") {
           const dDrag = Math.pow(p.kind === "rubber_pop" ? 0.93 : 0.96, dt * 60);
           p.vy += world.gravity * (p.kind === "rubber_pop" ? 0.42 : 0.78) * dt;
@@ -2803,6 +3171,11 @@ window.Physics = (() => {
         detonateTNT(b);
       } else if (b.type === "balloon") {
         popBalloon(b);
+      } else if (b.type === "slime") {
+        splitSlime(b);
+      } else if (b.type === "fan") {
+        b.fanTurboTimer = Math.max(b.fanTurboTimer || 0, 4.0);
+        Sfx.play("iron", 0.50, 1.72 + Math.random() * 0.2);
       } else if (b.type === "glass") {
         damageGlass(b, 320 + 140 * power, 320, dirX, dirY, false);
       } else if (b.type === "ice") {
@@ -2838,6 +3211,10 @@ window.Physics = (() => {
     world.igniteTNT = igniteTNT;
     world.detonateTNT = detonateTNT;
     world.popBalloon = popBalloon;
+    world.spawnRagdoll = spawnRagdoll;
+    world.splitSlime = splitSlime;
+    world.extinguishBody = extinguishBody;
+    world.freezeBody = freezeBody;
     world.igniteCrateAtWorld = igniteCrateAtWorld;
     world.zapBody = zapBody;
     world.wakeBody = wakeBody;
