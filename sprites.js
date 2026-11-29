@@ -1039,6 +1039,199 @@ window.Sprites = (() => {
   })();
 
   // =========================================================================
+  // 5B. 3D NORMAL-MAPPED FACETED EARTH BOULDER (30x30, 3 VARIANTS + ROCK SHARDS)
+  // =========================================================================
+  const ROCK_RAMP_RGB = [
+    [40, 36, 44],   // Deep shadow granite
+    [68, 63, 72],   // Dark slate
+    [104, 98, 106], // Mid granite
+    [146, 138, 144],// Lit stone facet
+    [192, 184, 182],// Bright rock edge
+  ];
+  const MOSS_RAMP_RGB = [
+    [32, 58, 36],
+    [54, 96, 50],
+    [88, 138, 66],
+    [128, 174, 88],
+  ];
+  const ROCK_OUTLINE_RGB = [20, 17, 24];
+  const ROCK_CRACK_RGB = [26, 22, 28];
+
+  function buildRockNormalVariant(variant) {
+    const s = 30;
+    const half = 14.5;
+    const inside = new Uint8Array(s * s);
+    const seedA = 1.1 + variant * 2.17;
+    const seedB = 0.7 + variant * 1.63;
+
+    for (let y = 0; y < s; y++) {
+      for (let x = 0; x < s; x++) {
+        const dx = x - half;
+        const dy = y - half;
+        const ang = Math.atan2(dy, dx);
+        // Faceted angular polygon-like boulder silhouette (organic jagged stone!)
+        const facet =
+          Math.cos(ang * 5 + seedA) * 1.15 +
+          Math.sin(ang * 3 - seedB) * 1.05 +
+          Math.cos(ang * 7 + seedA * 1.7) * 0.55;
+        const maxR = 11.4 + facet;
+        if (dx * dx + dy * dy <= maxR * maxR) {
+          inside[y * s + x] = 1;
+        }
+      }
+    }
+
+    const pixels = [];
+    for (let y = 0; y < s; y++) {
+      for (let x = 0; x < s; x++) {
+        const idx = y * s + x;
+        if (!inside[idx]) {
+          // 1px dark rock outline
+          if (
+            (x > 0 && inside[idx - 1]) ||
+            (x < s - 1 && inside[idx + 1]) ||
+            (y > 0 && inside[idx - s]) ||
+            (y < s - 1 && inside[idx + s])
+          ) {
+            pixels.push({ x, y, kind: "outline" });
+          }
+          continue;
+        }
+        const dx = (x - half) / 13.0;
+        const dy = (y - half) / 13.0;
+        // Chiseled flat stone facets via quantized angular noise
+        const ridge = Math.sin(x * 0.48 + y * 0.25 + seedA) * 0.28 + Math.cos(x * 0.28 - y * 0.52 + seedB) * 0.24;
+        let nx = dx * 0.82 + ridge;
+        let ny = dy * 0.82 - ridge * 0.75;
+        const nxy2 = nx * nx + ny * ny;
+        const nz = nxy2 < 0.92 ? Math.sqrt(1 - nxy2) : 0.28;
+        const inv = 1 / Math.hypot(nx, ny, nz);
+        const speck = ((x * 29 + y * 53 + variant * 19) & 15);
+        const ao = speck === 0 ? 0.78 : speck === 15 ? 1.14 : 0.96 + ridge * 0.22;
+        // Subtle earthy moss patches near top facet
+        const isMoss = dy < -0.22 && Math.sin(x * 0.7 + seedB) + Math.cos(y * 0.9 + seedA) > 0.75;
+        // Deterministic crack masks for damage stages 1 & 2
+        const c1 = Math.abs((x - 14) - (y - 10) * 0.6 + Math.sin(y * 0.8) * 1.1) < 0.65 && y >= 7 && y <= 20;
+        const c2 = Math.abs((x - 15) + (y - 16) * 0.75 + Math.cos(x * 0.7) * 1.1) < 0.65 && x >= 7 && x <= 23;
+        pixels.push({ x, y, kind: "stone", nx: nx * inv, ny: ny * inv, nz: nz * inv, ao, isMoss, c1, c2 });
+      }
+    }
+    return pixels;
+  }
+
+  const rockNormalVariants = [
+    buildRockNormalVariant(0),
+    buildRockNormalVariant(1),
+    buildRockNormalVariant(2),
+  ];
+  const rockCache = new Map();
+
+  function drawLitRock(ctx, x, y, angle, damageStage, variant, light) {
+    const vIdx = (variant || 0) % 3;
+    const stage = damageStage || 0;
+    const { lx, ly, lz, intensity } = toLocalLight(light, angle);
+    const key = `${vIdx}|${stage}|${Math.round(lx * 6)},${Math.round(ly * 6)},${Math.round(Math.min(1.35, intensity) * 10)}`;
+
+    const cached = cacheGetOrSet(rockCache, key, 192, () => {
+      const { c, ctx: rctx } = makeCanvas(30, 30);
+      const img = rctx.createImageData(30, 30);
+      const data = img.data;
+      const pixels = rockNormalVariants[vIdx];
+      const intScale = Math.min(1.22, 0.28 + intensity * 0.86);
+
+      for (let i = 0; i < pixels.length; i++) {
+        const p = pixels[i];
+        const off = (p.y * 30 + p.x) * 4;
+        let rgb;
+        if (p.kind === "outline") {
+          rgb = ROCK_OUTLINE_RGB;
+        } else if ((stage >= 1 && p.c1) || (stage >= 2 && p.c2)) {
+          rgb = ROCK_CRACK_RGB;
+        } else {
+          const ndotl = (p.nx * lx + p.ny * ly + p.nz * lz) * p.ao;
+          const litVal = Math.max(0, Math.min(1, (ndotl * 0.64 + 0.44) * intScale));
+          rgb = pickDitheredRamp(p.isMoss ? MOSS_RAMP_RGB : ROCK_RAMP_RGB, litVal, p.x, p.y);
+        }
+        data[off] = rgb[0];
+        data[off + 1] = rgb[1];
+        data[off + 2] = rgb[2];
+        data[off + 3] = 255;
+      }
+      rctx.putImageData(img, 0, 0);
+      return c;
+    });
+
+    ctx.save();
+    ctx.translate(Math.round(x), Math.round(y));
+    ctx.rotate(angle);
+    ctx.drawImage(cached, -15, -15);
+    ctx.restore();
+  }
+
+  // Pre-build 6 chunky jagged granite shards for when an Earth Boulder shatters!
+  const rockShardPieces = (() => {
+    const seeds = [
+      { x: 10, y: 9 }, { x: 20, y: 10 },
+      { x: 8, y: 17 }, { x: 16, y: 15 }, { x: 22, y: 18 },
+      { x: 14, y: 22 },
+    ];
+    const pixels = rockNormalVariants[0];
+    const buckets = seeds.map(() => []);
+    for (const p of pixels) {
+      if (p.kind !== "stone") continue;
+      let best = 0, bestD = Infinity;
+      for (let k = 0; k < seeds.length; k++) {
+        const d = (p.x - seeds[k].x) ** 2 + (p.y - seeds[k].y) ** 2;
+        if (d < bestD) { bestD = d; best = k; }
+      }
+      buckets[best].push(p);
+    }
+    const pieces = [];
+    for (const b of buckets) {
+      if (b.length < 4) continue;
+      let minX = 30, maxX = -1, minY = 30, maxY = -1;
+      for (const p of b) {
+        if (p.x < minX) minX = p.x; if (p.x > maxX) maxX = p.x;
+        if (p.y < minY) minY = p.y; if (p.y > maxY) maxY = p.y;
+      }
+      const pw = maxX - minX + 3, ph = maxY - minY + 3;
+      const { c, ctx: pctx } = makeCanvas(pw, ph);
+      const mask = new Uint8Array(pw * ph);
+      for (const p of b) {
+        const lx = p.x - minX + 1, ly = p.y - minY + 1;
+        mask[ly * pw + lx] = 1;
+        const litVal = Math.max(0, Math.min(1, ((p.nx * -0.45 + p.ny * -0.55 + p.nz * 0.70) * p.ao) * 0.62 + 0.46));
+        const rgb = pickDitheredRamp(p.isMoss ? MOSS_RAMP_RGB : ROCK_RAMP_RGB, litVal, p.x, p.y);
+        pctx.fillStyle = `rgb(${rgb[0]},${rgb[1]},${rgb[2]})`;
+        pctx.fillRect(lx, ly, 1, 1);
+      }
+      pctx.fillStyle = "#141118";
+      for (let y = 0; y < ph; y++) {
+        for (let x = 0; x < pw; x++) {
+          const i = y * pw + x;
+          if (mask[i]) continue;
+          if ((x > 0 && mask[i - 1]) || (x < pw - 1 && mask[i + 1]) || (y > 0 && mask[i - pw]) || (y < ph - 1 && mask[i + pw])) {
+            pctx.fillRect(x, y, 1, 1);
+          }
+        }
+      }
+      pieces.push({
+        canvas: c,
+        ox: (minX + maxX + 1) * 0.5 - 15,
+        oy: (minY + maxY + 1) * 0.5 - 15,
+        r: Math.max(3.5, Math.min(pw, ph) * 0.42),
+      });
+    }
+    return pieces;
+  })();
+
+  const rockIconSprite = (() => {
+    const { c, ctx } = makeCanvas(30, 30);
+    drawLitRock(ctx, 15, 15, 0, 0, 0, { lx: -0.5, ly: -0.55, lz: 0.66, intensity: 1.0 });
+    return c;
+  })();
+
+  // =========================================================================
   // 6. OVERHEAD HANGING WORKSHOP LAMP (34x18, ON & OFF)
   // =========================================================================
   const LAMP_PAL_ON = {
@@ -1203,6 +1396,39 @@ window.Sprites = (() => {
             if (col) { ctx.fillStyle = col; ctx.fillRect(x, y + 3, 1, 1); }
           }
         }
+      } else if (icon === "wind") {
+        // Crisp 24x24 pixel-art swirling wind gusts
+        const wind = [
+          "........................",
+          ".........0000...........",
+          "........034430..........",
+          ".......03400330.........",
+          "......0340..0430........",
+          "..00003430..0340........",
+          ".03444430...0340........",
+          ".023333000003430........",
+          "..0000023444430.........",
+          "........000000..........",
+          "....000000000000000.....",
+          "...03444444444444330....",
+          "...02222222222233430....",
+          "....0000000000000340....",
+          "...............03430....",
+          "......0000000003430.....",
+          ".....0344444444330......",
+          ".....022333333300.......",
+          "......000000000.........",
+          "........................",
+        ];
+        const pal = { "0": "#122634", "2": "#5ea8c4", "3": "#9ce6f0", "4": "#eaffff" };
+        for (let y = 0; y < wind.length; y++) {
+          for (let x = 0; x < wind[y].length; x++) {
+            const c = pal[wind[y][x]];
+            if (c) { ctx.fillStyle = c; ctx.fillRect(x, y + 2, 1, 1); }
+          }
+        }
+      } else if (icon === "earth") {
+        ctx.drawImage(rockIconSprite, 0, 0, 30, 30, 0, 0, 24, 24);
       } else if (icon === "crate") {
         ctx.drawImage(crateSprite, 0, 0, 28, 28, 2, 2, 20, 20);
       } else if (icon === "iron") {
@@ -1238,6 +1464,8 @@ window.Sprites = (() => {
     splitLiveCrateIntoChunks,
     drawLitIron,
     drawLitSpring,
+    drawLitRock,
+    rockShardPieces,
     drawDitheredBall,
     lampOnSprite,
     lampOffSprite,

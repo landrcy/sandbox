@@ -107,6 +107,18 @@
   let lightningSparkAccum = 0;
   let lightningSfxCooldown = 0;
 
+  // Wind power state (`Q`: LMB directional gust stream, RMB swirling tornado vortex!)
+  let windDirX = 1;
+  let windDirY = -0.14;
+  const windStreaks = [];
+  let windStreakAccum = 0;
+  let windSfxCooldown = 0;
+
+  // Earth power state (`R`: LMB summon & fling granite boulders, RMB seismic earthquake eruption!)
+  let nextRockSeed = 0;
+  let earthQuakeCooldown = 0;
+  const earthCracks = [];
+
   // =========================================================================
   // UNLIMITED ONE-BODY EULERIAN PIXEL-ART WATER ENGINE (ZERO LAG, NO CAP!)
   //  - Continuous pressurized liquid mass grid (2x2 px cells) -> ONE unified body!
@@ -497,12 +509,12 @@
     pointer.prevX = pointer.x;
     pointer.prevY = pointer.y;
 
-    // 1. Fireball Tool (`5`): cursor aura + whip-slowdown release (blocked underwater!)
-    if (activeTool === "fireball" && pointer.inside) {
+    // 1. Fireball Tool (`5`): click-only flames & whip-slowdown release (ZERO emission while hovering!)
+    if (activeTool === "fireball" && pointer.inside && pointer.down && pointer.button === 0) {
       const inWater = isWaterNearWorld(pointer.x, pointer.y);
-      const boosted = pointer.down && pointer.button === 0;
+      const boosted = true;
       const chargeScale = whip.armed ? Math.min(1.45, 1 + (whip.peakSpeed - 200) / 700) : 1.0;
-      const cursorR = (boosted ? 7.2 : 5.0) * chargeScale;
+      const cursorR = 7.2 * chargeScale;
       const momFx = pointer.vx * 0.010;
       const momFy = pointer.vy * 0.010 - 1.1;
 
@@ -516,11 +528,11 @@
           }
         }
       } else {
-        injectHeat(pointer.x, pointer.y, cursorR, boosted ? 255 : 225, momFx, momFy);
-        for (let k = 0; k < (boosted ? 3 : 2); k++) {
+        injectHeat(pointer.x, pointer.y, cursorR, 255, momFx, momFy);
+        for (let k = 0; k < 3; k++) {
           const a = auraClock * 5.2 + k * 2.2 + Math.random() * 0.8;
-          const d = (boosted ? 6.0 : 4.0) * (0.5 + Math.random() * 0.55);
-          injectHeat(pointer.x + Math.cos(a) * d, pointer.y + Math.sin(a) * d, boosted ? 3.2 : 2.3, 210, momFx, momFy);
+          const d = 6.0 * (0.5 + Math.random() * 0.55);
+          injectHeat(pointer.x + Math.cos(a) * d, pointer.y + Math.sin(a) * d, 3.2, 210, momFx, momFy);
         }
 
         world.applyFireImpulse(
@@ -529,16 +541,16 @@
           pointer.vx * 0.35,
           pointer.vy * 0.35 - 20,
           cursorR + 4,
-          boosted ? 2.2 : 0.8,
+          2.2,
           dt
         );
 
-        // Moderate sparks around cursor
-        cursorSparkAccum += dt * (boosted ? 24 : 11);
+        // Moderate sparks around cursor while clicking
+        cursorSparkAccum += dt * 24;
         while (cursorSparkAccum >= 1) {
           cursorSparkAccum -= 1;
           const ang = Math.random() * Math.PI * 2;
-          const dist = Math.random() * (boosted ? 7 : 4.5);
+          const dist = Math.random() * 7;
           world.particles.push({
             kind: "fire_spark",
             x: pointer.x + Math.cos(ang) * dist,
@@ -552,10 +564,8 @@
         }
       }
 
-      // WHIP-SLOWDOWN RELEASE LOGIC:
-      // 1) Arm & track peak momentum while moving fast
-      // 2) Fire ONLY once you slow down (decelerate below 65% of peak speed) or snap-turn!
-      const armThreshold = boosted ? 175 : 230;
+      // WHIP-SLOWDOWN RELEASE LOGIC (only while holding LMB!)
+      const armThreshold = 175;
       if (whip.cooldown <= 0) {
         if (pointer.speed >= armThreshold) {
           if (!whip.armed || pointer.speed >= whip.peakSpeed) {
@@ -564,7 +574,6 @@
             whip.peakVx = pointer.vx;
             whip.peakVy = pointer.vy;
           } else {
-            // Check slowdown OR sharp direction snap!
             const dot = (pointer.vx * whip.peakVx + pointer.vy * whip.peakVy) /
               (Math.max(1, pointer.speed) * Math.max(1, whip.peakSpeed));
             if (pointer.speed < whip.peakSpeed * 0.68 || dot < 0.35) {
@@ -572,7 +581,6 @@
             }
           }
         } else if (whip.armed) {
-          // Speed dropped below threshold -> snap release the charged fire throw!
           releaseWhipFire(boosted);
         }
       }
@@ -665,7 +673,7 @@
       if (b.type === "crate") burnPixels += b.burningCount || 0;
       else if (b.type === "firepot" && b.onFire) firePots++;
     }
-    const cursorHeat = (activeTool === "fireball" && pointer.inside) ? (pointer.down ? 0.65 : 0.32) : 0;
+    const cursorHeat = (activeTool === "fireball" && pointer.inside && pointer.down && pointer.button === 0) ? 0.65 : 0;
     const ambience = Math.min(1.0, firePots * 0.22 + burnPixels * 0.010 + cursorHeat + fireBolts.length * 0.08);
     Sfx.updateFireAmbience(ambience, dt);
   }
@@ -1568,6 +1576,7 @@
           b.type === "crate" ? 1.58 :
           (b.type === "pot" || b.type === "firepot") ? 1.15 :
           b.type === "spring" ? 0.85 :
+          b.type === "rock" ? 0.40 :
           b.type === "iron" ? 0.30 : 1.15;
 
         if (grav > 0) {
@@ -2555,6 +2564,345 @@
     }
   }
 
+  // =========================================================================
+  // WIND POWER ENGINE (`Q`: LMB Directional Gust Stream, RMB Tornado Vortex!)
+  // =========================================================================
+  function updateWindSystem(dt) {
+    if (windSfxCooldown > 0) windSfxCooldown = Math.max(0, windSfxCooldown - dt);
+
+    for (let i = windStreaks.length - 1; i >= 0; i--) {
+      const s = windStreaks[i];
+      s.life -= dt;
+      if (s.life <= 0) {
+        windStreaks.splice(i, 1);
+        continue;
+      }
+      if (s.vortex) {
+        s.ang += s.angVel * dt;
+        s.rad = Math.max(4, s.rad - s.pull * dt);
+        s.x = s.cx + Math.cos(s.ang) * s.rad;
+        s.y = s.cy + Math.sin(s.ang) * s.rad;
+      } else {
+        s.x += s.vx * dt;
+        s.y += s.vy * dt;
+      }
+    }
+
+    if (activeTool !== "wind" || !pointer.inside || !pointer.down) return;
+    if (pointer.button !== 0 && pointer.button !== 2) return;
+
+    const isVortex = pointer.button === 2;
+    if (!isVortex && pointer.speed > 18) {
+      const tx = pointer.vx / pointer.speed;
+      const ty = pointer.vy / pointer.speed;
+      const blend = 1 - Math.exp(-16 * dt);
+      windDirX += (tx - windDirX) * blend;
+      windDirY += (ty - windDirY) * blend;
+      const dl = Math.hypot(windDirX, windDirY) || 1;
+      windDirX /= dl;
+      windDirY /= dl;
+    }
+
+    const radius = isVortex ? 138 : 118;
+    const strength = isVortex ? 1080 : 940;
+    world.applyWindForce(pointer.x, pointer.y, windDirX, windDirY, radius, strength, dt, isVortex);
+
+    // Push & ripple cohesive water surface with wind gusts or tornado swirl!
+    if (hasWater && waterMass && waterVx) {
+      const minX = 3;
+      const maxX = Math.min(wfW - 4, (world.width - 7) >> 1);
+      const minY = 3;
+      const maxY = Math.min(wfH - 2, (world.floorY - 1) >> 1);
+      const cx = pointer.x * 0.5;
+      const cy = pointer.y * 0.5;
+      const wRad = isVortex ? 56 : 48;
+      const x0 = Math.max(minX, Math.floor(cx - wRad));
+      const x1 = Math.min(maxX, Math.ceil(cx + wRad));
+      const y0 = Math.max(minY, Math.floor(cy - wRad));
+      const y1 = Math.min(maxY, Math.ceil(cy + wRad));
+
+      for (let gy = y0; gy <= y1; gy++) {
+        const dy = gy + 0.5 - cy;
+        const ro = gy * wfW;
+        for (let gx = x0; gx <= x1; gx++) {
+          const idx = ro + gx;
+          if (waterMass[idx] < 0.04 || solidMask[idx]) continue;
+          const dx = gx + 0.5 - cx;
+          const dist = Math.hypot(dx, dy);
+          if (dist > wRad) continue;
+          const fall = 1 - dist / wRad;
+          let pushX = 0;
+          if (isVortex) {
+            const invD = dist > 1 ? 1 / dist : 0;
+            pushX = (-dy * invD * 2.4 - dx * invD * 1.1) * fall * dt * 16;
+          } else {
+            pushX = windDirX * 2.6 * fall * dt * 16;
+          }
+          const nv = waterVx[idx] + pushX;
+          waterVx[idx] = nv > 3.0 ? 3.0 : nv < -3.0 ? -3.0 : nv;
+        }
+      }
+    }
+
+    // Blow 2D simulated fire heat-map & firebolts with wind!
+    if (flowX && flowY && fireCanvas) {
+      const fw = fireCanvas.width;
+      const fh = fireCanvas.height;
+      const fRad = isVortex ? 54 : 50;
+      const x0 = Math.max(7, Math.floor(pointer.x - fRad));
+      const x1 = Math.min(fw - 8, Math.ceil(pointer.x + fRad));
+      const y0 = Math.max(7, Math.floor(pointer.y - fRad));
+      const y1 = Math.min(Math.min(fh - 2, world.floorY) - 1, Math.ceil(pointer.y + fRad));
+      for (let y = y0; y <= y1; y += 2) {
+        const dy = y - pointer.y;
+        const ro = y * fw;
+        for (let x = x0; x <= x1; x += 2) {
+          const dx = x - pointer.x;
+          const dist = Math.hypot(dx, dy);
+          if (dist > fRad) continue;
+          const fall = 1 - dist / fRad;
+          let afx = 0, afy = 0;
+          if (isVortex) {
+            const invD = dist > 2 ? 1 / dist : 0;
+            afx = (-dy * invD * 2.8 - dx * invD * 1.1) * fall;
+            afy = (dx * invD * 2.8 - dy * invD * 1.1 - 0.6) * fall;
+          } else {
+            afx = windDirX * 3.2 * fall;
+            afy = windDirY * 3.2 * fall;
+          }
+          const idx = ro + x;
+          flowX[idx] = Math.max(-5, Math.min(5, flowX[idx] + afx * 0.45));
+          flowY[idx] = Math.max(-5, Math.min(5, flowY[idx] + afy * 0.45));
+        }
+      }
+    }
+
+    for (const fb of fireBolts) {
+      const dx = fb.x - pointer.x;
+      const dy = fb.y - pointer.y;
+      const dist = Math.hypot(dx, dy);
+      if (dist > radius) continue;
+      const fall = 1 - dist / radius;
+      if (isVortex) {
+        const invD = dist > 2 ? 1 / dist : 0;
+        fb.vx += (-dy * invD * 720 - dx * invD * 420) * fall * dt;
+        fb.vy += (dx * invD * 720 - dy * invD * 420) * fall * dt;
+      } else {
+        fb.vx += windDirX * 760 * fall * dt;
+        fb.vy += windDirY * 760 * fall * dt;
+      }
+    }
+
+    for (const sp of steamPuffs) {
+      const dx = sp.x - pointer.x;
+      const dy = sp.y - pointer.y;
+      const dist = Math.hypot(dx, dy);
+      if (dist > radius) continue;
+      const fall = 1 - dist / radius;
+      sp.vx += (isVortex ? (-dy / (dist || 1)) * 220 : windDirX * 260) * fall * dt;
+      sp.vy += (isVortex ? (dx / (dist || 1)) * 220 : windDirY * 260) * fall * dt;
+    }
+
+    // Spawn crisp 1px pixel wind streaks
+    windStreakAccum += dt * (isVortex ? 48 : 38);
+    while (windStreakAccum >= 1) {
+      windStreakAccum -= 1;
+      if (isVortex) {
+        const ang = Math.random() * Math.PI * 2;
+        const rad = 18 + Math.random() * 88;
+        windStreaks.push({
+          vortex: true,
+          cx: pointer.x,
+          cy: pointer.y,
+          ang,
+          rad,
+          angVel: 6.5 + Math.random() * 4.5,
+          pull: 48 + Math.random() * 42,
+          x: pointer.x + Math.cos(ang) * rad,
+          y: pointer.y + Math.sin(ang) * rad,
+          len: 7 + Math.random() * 9,
+          life: 0.24 + Math.random() * 0.18,
+          maxLife: 0.42,
+          bright: Math.random() < 0.35,
+        });
+      } else {
+        const px = -windDirY;
+        const py = windDirX;
+        const spread = (Math.random() - 0.5) * 66;
+        const back = -18 - Math.random() * 26;
+        const spd = 280 + Math.random() * 190;
+        windStreaks.push({
+          vortex: false,
+          x: pointer.x + windDirX * back + px * spread,
+          y: pointer.y + windDirY * back + py * spread,
+          vx: windDirX * spd,
+          vy: windDirY * spd,
+          dx: windDirX,
+          dy: windDirY,
+          len: 9 + Math.random() * 13,
+          life: 0.22 + Math.random() * 0.16,
+          maxLife: 0.38,
+          bright: Math.random() < 0.35,
+        });
+      }
+    }
+
+    if (windSfxCooldown <= 0) {
+      Sfx.play("fire_whoosh", isVortex ? 0.34 : 0.26, isVortex ? (1.38 + Math.random() * 0.14) : (1.58 + Math.random() * 0.18));
+      windSfxCooldown = 0.24;
+    }
+  }
+
+  function renderWind() {
+    if (!world) return;
+    if (windStreaks.length > 0) {
+      ctx.save();
+      for (const s of windStreaks) {
+        const alpha = Math.min(0.88, (s.life / s.maxLife) * 1.15);
+        ctx.globalAlpha = alpha;
+        const col = s.bright ? "#ffffff" : "#9ceeff";
+        if (s.vortex) {
+          const tx = -Math.sin(s.ang);
+          const ty = Math.cos(s.ang);
+          drawPixelLine(s.x, s.y, s.x - tx * s.len, s.y - ty * s.len, col);
+        } else {
+          drawPixelLine(s.x, s.y, s.x - s.dx * s.len, s.y - s.dy * s.len, col);
+        }
+      }
+      ctx.restore();
+    }
+
+    if (activeTool === "wind" && pointer.inside) {
+      const ix = Math.round(pointer.x);
+      const iy = Math.round(pointer.y);
+      ctx.save();
+      if (pointer.down && pointer.button === 2) {
+        // Spinning tornado vortex ring
+        ctx.globalAlpha = 0.78;
+        for (let k = 0; k < 4; k++) {
+          const a0 = auraClock * 11 + k * (Math.PI * 0.5);
+          const a1 = a0 + 0.65;
+          drawPixelLine(
+            pointer.x + Math.cos(a0) * 12,
+            pointer.y + Math.sin(a0) * 12,
+            pointer.x + Math.cos(a1) * 12,
+            pointer.y + Math.sin(a1) * 12,
+            k % 2 === 0 ? "#ffffff" : "#7ee6ff"
+          );
+        }
+      } else {
+        // Directional breeze reticle / gust pointer
+        const active = pointer.down && pointer.button === 0;
+        ctx.globalAlpha = active ? 0.88 : 0.55;
+        const tipX = pointer.x + windDirX * (active ? 15 : 10);
+        const tipY = pointer.y + windDirY * (active ? 15 : 10);
+        const ang = Math.atan2(windDirY, windDirX);
+        drawPixelLine(pointer.x - windDirX * 4, pointer.y - windDirY * 4, tipX, tipY, active ? "#ffffff" : "#9ceeff");
+        drawPixelLine(tipX, tipY, tipX - Math.cos(ang - 0.6) * 5, tipY - Math.sin(ang - 0.6) * 5, "#9ceeff");
+        drawPixelLine(tipX, tipY, tipX - Math.cos(ang + 0.6) * 5, tipY - Math.sin(ang + 0.6) * 5, "#9ceeff");
+        ctx.fillStyle = "#ffffff";
+        ctx.fillRect(ix, iy, 1, 1);
+      }
+      ctx.restore();
+    }
+  }
+
+  // =========================================================================
+  // EARTH POWER ENGINE (`R`: LMB Summon/Fling Boulders, RMB Earthquake!)
+  // =========================================================================
+  function triggerEarthquakePulse(epicenterX) {
+    if (!world) return;
+    world.triggerEarthquake(epicenterX, 1.0);
+
+    // Slosh water pool violently outward from the seismic epicenter!
+    if (hasWater && waterMass && waterVx) {
+      const minX = 3;
+      const maxX = Math.min(wfW - 4, (world.width - 7) >> 1);
+      const minY = 3;
+      const maxY = Math.min(wfH - 2, (world.floorY - 1) >> 1);
+      const cx = epicenterX * 0.5;
+      const rad = 75;
+      for (let gy = Math.max(minY, maxY - 26); gy <= maxY; gy++) {
+        const ro = gy * wfW;
+        for (let gx = Math.max(minX, Math.floor(cx - rad)); gx <= Math.min(maxX, Math.ceil(cx + rad)); gx++) {
+          const idx = ro + gx;
+          if (waterMass[idx] < 0.05 || solidMask[idx]) continue;
+          const dx = gx - cx;
+          const fall = Math.max(0.2, 1 - Math.abs(dx) / rad);
+          const dir = dx >= 0 ? 1 : -1;
+          const nv = waterVx[idx] + dir * 2.1 * fall + (Math.random() - 0.5) * 0.8;
+          waterVx[idx] = nv > 3.0 ? 3.0 : nv < -3.0 ? -3.0 : nv;
+        }
+      }
+    }
+
+    // Erupt rocky dust chips & seismic floor crack lines!
+    const fy = world.floorY;
+    for (let k = 0; k < 14; k++) {
+      const rx = Math.max(10, Math.min(world.width - 10, epicenterX + (Math.random() - 0.5) * 185));
+      world.particles.push({
+        kind: "dust_chip",
+        x: rx,
+        y: fy - 1 - Math.random() * 3,
+        vx: (rx - epicenterX) * 0.8 + (Math.random() - 0.5) * 85,
+        vy: -95 - Math.random() * 145,
+        life: 0.45 + Math.random() * 0.45,
+        maxLife: 0.90,
+        size: Math.random() < 0.4 ? 2 : 1,
+        tone: Math.floor(Math.random() * 3),
+      });
+    }
+
+    for (let k = 0; k < 3; k++) {
+      const sx = Math.max(14, Math.min(world.width - 14, epicenterX + (Math.random() - 0.5) * 120));
+      const dir = Math.random() < 0.5 ? -1 : 1;
+      const pts = [{ x: sx, y: fy }];
+      let cx = sx;
+      let cy = fy;
+      for (let s = 0; s < 4; s++) {
+        cx += dir * (4 + Math.random() * 7);
+        cy += 2 + Math.random() * 3;
+        pts.push({ x: Math.max(7, Math.min(world.width - 7, cx)), y: Math.min(world.height - 2, cy) });
+      }
+      earthCracks.push({ pts, life: 0.72, maxLife: 0.72 });
+    }
+
+    Sfx.play("fire_rumble", 0.68, 0.72 + Math.random() * 0.10);
+    Sfx.play("wood", 0.46, 0.50 + Math.random() * 0.08);
+  }
+
+  function updateEarthSystem(dt) {
+    if (earthQuakeCooldown > 0) earthQuakeCooldown = Math.max(0, earthQuakeCooldown - dt);
+
+    for (let i = earthCracks.length - 1; i >= 0; i--) {
+      earthCracks[i].life -= dt;
+      if (earthCracks[i].life <= 0) earthCracks.splice(i, 1);
+    }
+
+    if (activeTool === "earth" && pointer.inside && pointer.down && pointer.button === 2) {
+      if (earthQuakeCooldown <= 0) {
+        triggerEarthquakePulse(pointer.x);
+        earthQuakeCooldown = 0.17;
+      }
+    }
+  }
+
+  function renderEarth() {
+    if (!world || earthCracks.length === 0) return;
+    ctx.save();
+    for (const crack of earthCracks) {
+      const frac = Math.max(0, Math.min(1, crack.life / crack.maxLife));
+      ctx.globalAlpha = Math.min(0.95, frac * 1.35);
+      for (let i = 0; i < crack.pts.length - 1; i++) {
+        const a = crack.pts[i];
+        const b = crack.pts[i + 1];
+        drawPixelLine(a.x, a.y - 1, b.x, b.y - 1, frac > 0.55 ? "#d8a868" : "#6c5240");
+        drawPixelLine(a.x, a.y, b.x, b.y, "#140e16");
+      }
+    }
+    ctx.restore();
+  }
+
   function getLampPos() {
     return {
       x: Math.round(world.width * 0.5),
@@ -2619,16 +2967,15 @@
       }
     }
 
-    if (activeTool === "fireball" && pointer.inside) {
-      const boosted = pointer.down && pointer.button === 0;
+    if (activeTool === "fireball" && pointer.inside && pointer.down && pointer.button === 0) {
       const flicker = 1 + Math.sin(auraClock * 17) * 0.07;
       lights.push({
         kind: "fire",
         x: pointer.x,
         y: pointer.y,
         z: 36,
-        radius: (boosted ? 128 : 92) * flicker,
-        strength: (boosted ? 1.50 : 1.12) * flicker,
+        radius: 128 * flicker,
+        strength: 1.50 * flicker,
       });
     } else if (activeTool === "lightning" && pointer.inside) {
       const charging = !!(lightningAim && lightningAim.active);
@@ -3000,6 +3347,14 @@
         restitution: 0.35, friction: 0.88, ...extra,
       });
     }
+    if (type === "rock") {
+      return world.addBody({
+        type: "rock", shape: "circle", x, y, r: 13, mass: 4.2,
+        restitution: 0.16, friction: 0.84, hp: 460,
+        rockSeed: extra.rockSeed !== undefined ? extra.rockSeed : Math.floor(Math.random() * 3),
+        ...extra,
+      });
+    }
     return null;
   }
 
@@ -3022,6 +3377,8 @@
     fireBolts.length = 0;
     lightningBolts.length = 0;
     lightningAim = null;
+    windStreaks.length = 0;
+    earthCracks.length = 0;
     if (waterMass) waterMass.fill(0);
     if (waterVx) waterVx.fill(0);
     if (waterFall) waterFall.fill(0);
@@ -3166,6 +3523,8 @@
       Sprites.drawLitCrate(ctx, b.x, b.y, b.angle, b, light, world.simTime);
     } else if (b.type === "iron") {
       Sprites.drawLitIron(ctx, b.x, b.y, b.angle, light);
+    } else if (b.type === "rock") {
+      Sprites.drawLitRock(ctx, b.x, b.y, b.angle, b.damageStage, b.rockSeed, light);
     } else if (b.type === "spring") {
       Sprites.drawLitSpring(ctx, b.x, b.y, b.angle, b.springTimer > 0, light);
     }
@@ -3210,6 +3569,10 @@
         const iy = Math.round(p.y);
         ctx.fillStyle = col;
         ctx.fillRect(ix, iy, p.size, p.size);
+      } else if (p.kind === "dust_chip") {
+        const col = p.tone === 0 ? "#a49ba2" : p.tone === 1 ? "#746d7a" : "#8c6244";
+        ctx.fillStyle = col;
+        ctx.fillRect(Math.round(p.x), Math.round(p.y), p.size, p.size);
       }
       ctx.restore();
     }
@@ -3260,6 +3623,47 @@
 
   function renderPlacePreview(lights) {
     if (!pointer.inside || dragState || rampDraft) return;
+    if (activeTool === "fireball") {
+      if (pointer.down && pointer.button === 0) return;
+      const ix = Math.round(pointer.x);
+      const iy = Math.round(pointer.y);
+      ctx.save();
+      ctx.fillStyle = "rgba(255, 134, 46, 0.85)";
+      ctx.fillRect(ix - 5, iy, 3, 1);
+      ctx.fillRect(ix + 3, iy, 3, 1);
+      ctx.fillRect(ix, iy - 5, 1, 3);
+      ctx.fillRect(ix, iy + 3, 1, 3);
+      ctx.fillStyle = "rgba(255, 240, 178, 0.92)";
+      ctx.fillRect(ix, iy, 1, 1);
+      ctx.restore();
+      return;
+    }
+    if (activeTool === "earth") {
+      if (pointer.down) return;
+      const x = pointer.x;
+      const y = pointer.y;
+      const light = computeLightAt(x, y, lights);
+      const previewLight = {
+        lx: light.lx,
+        ly: light.ly,
+        lz: light.lz,
+        intensity: Math.max(0.75, light.intensity),
+      };
+      ctx.save();
+      ctx.globalAlpha = 0.56;
+      Sprites.drawLitRock(ctx, x, y, 0, 0, nextRockSeed, previewLight);
+      const hw = 15, hh = 15;
+      const ix = Math.round(x);
+      const iy = Math.round(y);
+      ctx.globalAlpha = 0.82;
+      ctx.fillStyle = "#d8b482";
+      ctx.fillRect(ix - hw, iy - hh, 4, 1); ctx.fillRect(ix - hw, iy - hh, 1, 4);
+      ctx.fillRect(ix + hw - 3, iy - hh, 4, 1); ctx.fillRect(ix + hw, iy - hh, 1, 4);
+      ctx.fillRect(ix - hw, iy + hh, 4, 1); ctx.fillRect(ix - hw, iy + hh - 3, 1, 4);
+      ctx.fillRect(ix + hw - 3, iy + hh, 4, 1); ctx.fillRect(ix + hw, iy + hh - 3, 1, 4);
+      ctx.restore();
+      return;
+    }
     if (activeTool === "water") {
       const isFlood = pointer.down && pointer.button === 2;
       const r = isFlood ? 11 : 4;
@@ -3353,6 +3757,8 @@
     renderSimulatedFireHeatMap();
     renderParticles(true);
     renderLightning();
+    renderWind();
+    renderEarth();
     renderDragTether();
     renderRampDraft();
     renderPlacePreview(lights);
@@ -3422,8 +3828,8 @@
     document.querySelectorAll(".tool-btn").forEach((btn) => {
       btn.classList.toggle("active", btn.dataset.tool === tool);
     });
-    canvas.classList.toggle("crosshair", tool !== "grab" && tool !== "fireball");
-    canvas.style.cursor = tool === "fireball" ? "none" : "";
+    canvas.classList.toggle("crosshair", tool !== "grab");
+    canvas.style.cursor = "";
   }
 
   function toggleLamp() {
@@ -3459,7 +3865,7 @@
     pointer.down = true;
     pointer.button = e.button;
 
-    if ((e.button === 2 && activeTool !== "water") || activeTool === "erase") {
+    if ((e.button === 2 && activeTool !== "water" && activeTool !== "wind" && activeTool !== "earth") || activeTool === "erase") {
       eraseWaterNear(x, y, 16);
       const hit = world.findBodyAt(x, y);
       if (hit) world.removeBody(hit);
@@ -3480,6 +3886,12 @@
     }
 
     if (activeTool === "fireball") {
+      if (isWaterNearWorld(x, y)) {
+        coolHeatRadius(x, y, 8);
+        for (let k = 0; k < 4; k++) spawnSteamPuff(x, y);
+        Sfx.play("fire_whoosh", 0.16, 1.82);
+        return;
+      }
       Sfx.play("fire_rumble", 0.35, 0.95);
       injectHeat(x, y, 9, 255, 0, -2.2);
       for (let k = 0; k < 8; k++) {
@@ -3531,6 +3943,43 @@
       return;
     }
 
+    if (activeTool === "wind") {
+      Sfx.play("fire_whoosh", e.button === 2 ? 0.34 : 0.26, e.button === 2 ? 1.40 : 1.62);
+      windSfxCooldown = 0.22;
+      return;
+    }
+
+    if (activeTool === "earth") {
+      if (e.button === 2) {
+        triggerEarthquakePulse(x);
+        earthQuakeCooldown = 0.17;
+        return;
+      }
+      const created = spawnObject("rock", x, y, { rockSeed: nextRockSeed });
+      nextRockSeed = (nextRockSeed + 1) % 3;
+      if (created) {
+        for (let k = 0; k < 10; k++) {
+          const a = Math.random() * Math.PI * 2;
+          const spd = 35 + Math.random() * 85;
+          world.particles.push({
+            kind: "dust_chip",
+            x: x + Math.cos(a) * 10,
+            y: y + Math.sin(a) * 10,
+            vx: Math.cos(a) * spd,
+            vy: Math.sin(a) * spd - 20,
+            life: 0.35 + Math.random() * 0.35,
+            maxLife: 0.70,
+            size: Math.random() < 0.35 ? 2 : 1,
+            tone: Math.floor(Math.random() * 3),
+          });
+        }
+        Sfx.play("wood", 0.55, 0.52 + Math.random() * 0.08);
+        Sfx.play("iron", 0.38, 0.64 + Math.random() * 0.08);
+        startGrab(created, x, y);
+      }
+      return;
+    }
+
     // Click -> spawn right at the hovered preview spot & immediately grab/drag/fling!
     if (PLACEABLE_TOOLS.has(activeTool)) {
       const extra = activeTool === "ball" ? { color: ballColor === "random" ? nextBallColor : ballColor } : {};
@@ -3548,7 +3997,7 @@
     pointer.y = y;
     pointer.inside = true;
 
-    if (pointer.down && ((pointer.button === 2 && activeTool !== "water") || activeTool === "erase")) {
+    if (pointer.down && ((pointer.button === 2 && activeTool !== "water" && activeTool !== "wind" && activeTool !== "earth") || activeTool === "erase")) {
       eraseWaterNear(x, y, 16);
       const hit = world.findBodyAt(x, y);
       if (hit) world.removeBody(hit);
@@ -3566,6 +4015,9 @@
   });
 
   function endPointer() {
+    if (activeTool === "fireball" && pointer.down && pointer.button === 0 && whip.armed && whip.cooldown <= 0) {
+      releaseWhipFire(true);
+    }
     pointer.down = false;
     if (lightningAim && lightningAim.active) {
       const aim = lightningAim;
@@ -3675,6 +4127,7 @@
         onFire: !!b.onFire,
       };
       if (b.type === "ball") entry.color = b.color;
+      if (b.type === "rock") entry.rockSeed = b.rockSeed || 0;
       if (b.type === "ramp") {
         entry.w = +b.w.toFixed(2);
         entry.h = +b.h.toFixed(2);
@@ -3703,6 +4156,8 @@
     fireBolts.length = 0;
     lightningBolts.length = 0;
     lightningAim = null;
+    windStreaks.length = 0;
+    earthCracks.length = 0;
     if (waterMass) waterMass.fill(0);
     if (waterVx) waterVx.fill(0);
     if (waterFall) waterFall.fill(0);
@@ -3751,6 +4206,7 @@
           color: it.color,
           hp: it.hp,
           onFire: it.onFire,
+          rockSeed: it.rockSeed,
         });
       }
       if (!b) continue;
@@ -3887,6 +4343,10 @@
     "W": "water",
     "e": "lightning",
     "E": "lightning",
+    "q": "wind",
+    "Q": "wind",
+    "r": "earth",
+    "R": "earth",
   };
 
   window.addEventListener("keydown", (e) => {
@@ -3924,6 +4384,8 @@
       updateFireSystem(dt);
       updateWaterSystem(dt);
       updateLightningSystem(dt);
+      updateWindSystem(dt);
+      updateEarthSystem(dt);
       world.step(dt, dragState);
     }
 

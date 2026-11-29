@@ -120,6 +120,8 @@ window.Physics = (() => {
       springTimer: 0,
       shockTimer: 0,
       shockHopTimer: 0,
+      grounded: false,
+      rockSeed: opts.rockSeed !== undefined ? opts.rockSeed : Math.floor(Math.random() * 3),
       dead: false,
     };
 
@@ -1113,6 +1115,112 @@ window.Physics = (() => {
       }
     }
 
+    function splitRockIntoShards(rock, hitNx = 0, hitNy = 0, isWallHit = false) {
+      const c = Math.cos(rock.angle);
+      const s = Math.sin(rock.angle);
+      const pieces = Sprites.rockShardPieces || [];
+      wakeNear(rock.x, rock.y, 72);
+
+      for (let i = 0; i < pieces.length; i++) {
+        const pc = pieces[i];
+        const rx = pc.ox * c - pc.oy * s;
+        const ry = pc.ox * s + pc.oy * c;
+        const dist = Math.hypot(rx, ry) || 1;
+        const dirX = rx / dist;
+        const dirY = ry / dist;
+        const mom = computeBreakMomentum(rock, rx, ry, hitNx, hitNy, isWallHit);
+        const burst = 55 + Math.random() * 75;
+        const maxLife = 4.6 + Math.random() * 1.6;
+
+        pushShardParticle({
+          kind: "shard",
+          piece: pc,
+          isRock: true,
+          onFire: false,
+          x: rock.x + rx,
+          y: rock.y + ry,
+          vx: mom.vx + dirX * burst + (Math.random() - 0.5) * 32,
+          vy: mom.vy + dirY * burst - 32 - Math.random() * 36,
+          angle: rock.angle,
+          omega: mom.omega + (Math.random() - 0.5) * 9,
+          r: pc.r,
+          life: maxLife,
+          maxLife,
+          bounces: 0,
+          settled: false,
+        });
+      }
+
+      for (let k = 0; k < 14; k++) {
+        const a = Math.random() * Math.PI * 2;
+        const spd = 45 + Math.random() * 115;
+        world.particles.push({
+          kind: "dust_chip",
+          x: rock.x + (Math.random() - 0.5) * 14,
+          y: rock.y + (Math.random() - 0.5) * 14,
+          vx: (rock.preVx || 0) * 0.4 + Math.cos(a) * spd,
+          vy: (rock.preVy || 0) * 0.4 + Math.sin(a) * spd - 30,
+          life: 0.45 + Math.random() * 0.45,
+          maxLife: 0.9,
+          size: Math.random() < 0.35 ? 2 : 1,
+          tone: Math.floor(Math.random() * 3),
+        });
+      }
+    }
+
+    function damageRock(rock, impulse, impactSpeed, hitNx = 0, hitNy = 0, isWallHit = false) {
+      if (rock.dead) return;
+      if (impulse < 440) {
+        const vol = impactVol(impactSpeed, 48, 340, 0.72);
+        if (vol > 0.025) {
+          Sfx.play("iron", vol * 0.55, 0.64 + Math.random() * 0.12);
+          Sfx.play("wood", vol * 0.65, 0.54 + Math.random() * 0.10);
+        }
+        return;
+      }
+
+      const dmg = (impulse - 380) * 0.58;
+      rock.hp -= dmg;
+
+      // Kick loose rocky chips on hard slam
+      for (let k = 0; k < 5; k++) {
+        world.particles.push({
+          kind: "dust_chip",
+          x: rock.x + (Math.random() - 0.5) * 10,
+          y: rock.y + (Math.random() - 0.5) * 10,
+          vx: (Math.random() - 0.5) * 95 + hitNx * 40,
+          vy: -35 - Math.random() * 65 + hitNy * 40,
+          life: 0.35 + Math.random() * 0.32,
+          maxLife: 0.68,
+          size: Math.random() < 0.3 ? 2 : 1,
+          tone: Math.floor(Math.random() * 3),
+        });
+      }
+
+      if (rock.hp <= 0) {
+        rock.dead = true;
+        world.smashedCount += 1;
+        world.shakeTimer = Math.max(world.shakeTimer, 0.19);
+        world.shakeIntensity = Math.max(world.shakeIntensity, 4.8);
+        splitRockIntoShards(rock, hitNx, hitNy, isWallHit);
+        Sfx.play("shatter", 0.78, 0.74 + Math.random() * 0.14);
+        Sfx.play("fire_rumble", 0.62, 0.78);
+        if (world.onSmash) world.onSmash(world.smashedCount);
+      } else {
+        const frac = rock.hp / rock.maxHp;
+        const nextStage = frac < 0.42 ? 2 : 1;
+        if (nextStage > rock.damageStage) {
+          rock.damageStage = nextStage;
+          Sfx.play("shatter", 0.36, 0.88 + Math.random() * 0.12);
+        }
+        const vol = impactVol(impactSpeed, 48, 340, 0.82);
+        if (vol > 0.025) {
+          Sfx.play("iron", vol * 0.62, 0.62 + Math.random() * 0.12);
+          Sfx.play("wood", vol * 0.72, 0.52 + Math.random() * 0.10);
+        }
+      }
+    }
+
     function triggerBallSquash(ball, nx, ny, impactSpeed) {
       if (ball.type !== "ball") return;
       const strength = Math.min(0.38, impactSpeed / 560);
@@ -1166,6 +1274,129 @@ window.Physics = (() => {
       }
     }
 
+    function applyWindForce(cx, cy, dirX, dirY, radius, strength, dt, isVortex = false) {
+      const len = Math.hypot(dirX, dirY) || 1;
+      const ux = dirX / len;
+      const uy = dirY / len;
+
+      for (const b of world.bodies) {
+        if (b.dead || b.invMass === 0 || b.pinned) continue;
+        const br = b.shape === "circle" ? b.r : Math.max(b.w, b.h) * 0.55;
+        const dx = b.x - cx;
+        const dy = b.y - cy;
+        const hitR = radius + br;
+        const d2 = dx * dx + dy * dy;
+        if (d2 > hitR * hitR) continue;
+
+        const dist = Math.sqrt(d2);
+        const falloff = Math.pow(1 - dist / hitR, 0.75);
+        wakeBody(b);
+        const massScale = Math.min(1.35, 0.28 + b.invMass * 1.15);
+
+        if (isVortex) {
+          // Swirl tangentially + pull smoothly toward the tornado eye with gentle upward lift!
+          const invD = dist > 2 ? 1 / dist : 0;
+          const rx = dx * invD;
+          const ry = dy * invD;
+          const tx = -ry;
+          const ty = rx;
+          const pull = dist > 16 ? Math.min(1.0, (dist - 14) / 38) : -0.15;
+          const fx = (tx * 0.92 - rx * 0.68 * pull) * strength * falloff * massScale;
+          const fy = (ty * 0.92 - ry * 0.68 * pull - 0.34) * strength * falloff * massScale;
+          b.vx += fx * dt;
+          b.vy += fy * dt;
+          b.omega += (4.8 * falloff * massScale) * dt;
+        } else {
+          // Directional gust stream with slight upward turbulence & realistic spin torque!
+          const fx = ux * strength * falloff * massScale;
+          const fy = (uy - 0.10) * strength * falloff * massScale;
+          b.vx += fx * dt;
+          b.vy += fy * dt;
+          const cross = dx * uy - dy * ux;
+          b.omega += (cross * 0.045 + (Math.random() - 0.5) * 1.8) * falloff * massScale * dt;
+          if (b.type === "ball" && strength * falloff > 450) {
+            triggerBallSquash(b, ux, uy, 170 * falloff);
+          }
+        }
+
+        // Clamp wind speed so bodies stay controllable and never tunnel through walls
+        const spd = Math.hypot(b.vx, b.vy);
+        if (spd > 780) {
+          b.vx = (b.vx / spd) * 780;
+          b.vy = (b.vy / spd) * 780;
+        }
+      }
+
+      for (const p of world.particles) {
+        if (p.kind !== "shard" && p.kind !== "dust_chip" && p.kind !== "fire_spark") continue;
+        const dx = p.x - cx;
+        const dy = p.y - cy;
+        const hitR = radius + (p.r || 3) + 12;
+        const d2 = dx * dx + dy * dy;
+        if (d2 > hitR * hitR) continue;
+        const dist = Math.sqrt(d2);
+        const falloff = 1 - dist / hitR;
+        if (p.kind === "shard") p.settled = false;
+        if (isVortex) {
+          const invD = dist > 2 ? 1 / dist : 0;
+          const rx = dx * invD;
+          const ry = dy * invD;
+          p.vx += (-ry * 1.15 - rx * 0.72) * strength * 0.85 * falloff * dt;
+          p.vy += (rx * 1.15 - ry * 0.72 - 0.45) * strength * 0.85 * falloff * dt;
+          if (p.omega !== undefined) p.omega += 12 * falloff * dt;
+        } else {
+          p.vx += ux * strength * 0.85 * falloff * dt;
+          p.vy += (uy - 0.16) * strength * 0.85 * falloff * dt;
+          if (p.omega !== undefined) p.omega += (dx * uy - dy * ux) * 0.09 * falloff * dt;
+        }
+      }
+    }
+
+    function triggerEarthquake(epicenterX, power = 1.0) {
+      wakeAll();
+      world.shakeTimer = Math.max(world.shakeTimer, 0.24);
+      world.shakeIntensity = Math.max(world.shakeIntensity, 5.4 * power);
+      const fy = world.floorY;
+
+      for (const b of world.bodies) {
+        if (b.dead || b.invMass === 0 || b.pinned) continue;
+        const halfH = b.shape === "circle" ? b.r : b.h * 0.5;
+        const alt = Math.max(0, fy - (b.y + halfH));
+        // Strongest seismic kick on floor/stacks near the ground, diminishing higher in mid-air
+        const groundFactor = b.grounded ? 1.0 : Math.max(0, 1 - alt / 165);
+        if (groundFactor <= 0.04) continue;
+
+        const dx = b.x - epicenterX;
+        const distFactor = Math.max(0.28, 1 - Math.abs(dx) / (world.width * 0.72));
+        const scale = groundFactor * distFactor * power;
+        const massBoost = Math.min(1.25, 0.45 + b.invMass * 0.85);
+        const dirSign = dx >= 0 ? 1 : -1;
+
+        b.vy -= (145 + Math.random() * 135) * scale * massBoost;
+        b.vx += (dirSign * (52 + Math.random() * 75) + (Math.random() - 0.5) * 90) * scale * massBoost;
+        b.omega += (Math.random() - 0.5) * 7.2 * scale * massBoost;
+        b.grounded = false;
+        b.preVx = b.vx;
+        b.preVy = b.vy;
+        b.preOmega = b.omega;
+
+        if (b.type === "ball") {
+          triggerBallSquash(b, 0, -1, 240 * scale);
+        }
+      }
+
+      for (const p of world.particles) {
+        if (p.kind !== "shard" && p.kind !== "dust_chip") continue;
+        const alt = Math.max(0, fy - p.y);
+        if (alt > 64) continue;
+        const distFactor = Math.max(0.3, 1 - Math.abs(p.x - epicenterX) / (world.width * 0.7));
+        if (p.kind === "shard") p.settled = false;
+        p.vy -= (135 + Math.random() * 140) * distFactor * power;
+        p.vx += (Math.random() - 0.5) * 145 * distFactor * power;
+        if (p.omega !== undefined) p.omega += (Math.random() - 0.5) * 14 * distFactor;
+      }
+    }
+
     function playPairImpactAudio(a, b, impactSpeed, totalImpulse, nx, ny, contacts) {
       if (a.type === "ball" || b.type === "ball") {
         const vol = impactVol(impactSpeed, 55, 440, 0.65);
@@ -1181,8 +1412,11 @@ window.Physics = (() => {
       if (b.type === "pot" || b.type === "firepot") damagePot(b, totalImpulse, impactSpeed, nx, ny, bHitsStatic);
       if (a.type === "crate") damageCrate(a, totalImpulse, impactSpeed, cx, cy, -nx, -ny, aHitsStatic);
       if (b.type === "crate") damageCrate(b, totalImpulse, impactSpeed, cx, cy, nx, ny, bHitsStatic);
+      if (a.type === "rock") damageRock(a, totalImpulse, impactSpeed, -nx, -ny, aHitsStatic);
+      if (b.type === "rock") damageRock(b, totalImpulse, impactSpeed, nx, ny, bHitsStatic);
 
       const hasIron = a.type === "iron" || b.type === "iron";
+      const hasRock = a.type === "rock" || b.type === "rock";
       const hasWood = a.type === "crate" || b.type === "crate" || a.type === "ramp" || b.type === "ramp";
       const onlyBallOrPot =
         (a.type === "ball" || a.type === "pot" || a.type === "firepot") &&
@@ -1192,7 +1426,7 @@ window.Physics = (() => {
         if (hasIron) {
           const vol = impactVol(impactSpeed, 45, 320, 0.90);
           if (vol > 0.02) Sfx.play("iron", vol, 0.85 + Math.random() * 0.14);
-        } else if (hasWood && a.type !== "ball" && b.type !== "ball" && a.type !== "pot" && b.type !== "pot" && a.type !== "firepot" && b.type !== "firepot") {
+        } else if (hasWood && !hasRock && a.type !== "ball" && b.type !== "ball" && a.type !== "pot" && b.type !== "pot" && a.type !== "firepot" && b.type !== "firepot") {
           const vol = impactVol(impactSpeed, 55, 350, 0.64);
           if (vol > 0.02) Sfx.play("wood", vol, 0.92 + Math.random() * 0.16);
         }
@@ -1281,7 +1515,11 @@ window.Physics = (() => {
             const vol = impactVol(spd, 75, 420, p.isWood ? 0.11 : 0.14);
             if (vol > 0.015) {
               p.bounces++;
-              Sfx.play(p.isWood ? "wood" : "shard", vol, p.isWood ? (1.2 + Math.random() * 0.25) : (1.55 + Math.random() * 0.28));
+              if (p.isRock) {
+                Sfx.play("wood", vol * 0.9, 0.58 + Math.random() * 0.16);
+              } else {
+                Sfx.play(p.isWood ? "wood" : "shard", vol, p.isWood ? (1.2 + Math.random() * 0.25) : (1.55 + Math.random() * 0.28));
+              }
             }
           }
         }
@@ -1451,6 +1689,7 @@ window.Physics = (() => {
           const b = bodies[i];
           if (b.dead) continue;
           if (b.invMass > 0 && !b.sleeping) {
+            b.grounded = false;
             b.vy += world.gravity * sdt;
             b.vx *= linDrag;
             b.vy *= linDrag;
@@ -1542,6 +1781,8 @@ window.Physics = (() => {
                   if (bodyB.sleeping && (maxImpact > 18 || (dragState && dragState.body === bodyA) || (bodyA.vx * bodyA.vx + bodyA.vy * bodyA.vy) > 680)) {
                     wakeBody(bodyB);
                   }
+                  if (m.ny < -0.45) bodyB.grounded = true;
+                  else if (m.ny > 0.45) bodyA.grounded = true;
                   pairManifolds.push({
                     a: bodyA, b: bodyB, nx: m.nx, ny: m.ny, contacts: m.contacts,
                     e: maxImpact < 46 ? 0 : Math.max(bodyA.restitution, bodyB.restitution),
@@ -1560,6 +1801,7 @@ window.Physics = (() => {
           if (!b.sleeping) collectBoundaryManifolds(b, wallManifolds);
         }
         for (const wm of wallManifolds) {
+          if (wm.ny < -0.5) wm.b.grounded = true;
           let maxImpact = 0;
           for (const cp of wm.contacts) {
             const rx = cp.x - wm.b.x, ry = cp.y - wm.b.y;
@@ -1710,6 +1952,8 @@ window.Physics = (() => {
             if (vol > 0.02) Sfx.play("bounce", vol, 0.90 + Math.random() * 0.18);
           } else if (b.type === "pot" || b.type === "firepot") {
             damagePot(b, totalJ, wm.preImpact, wm.nx, wm.ny, true);
+          } else if (b.type === "rock") {
+            damageRock(b, totalJ, wm.preImpact, wm.nx, wm.ny, true);
           } else if (b.type === "iron") {
             const vol = impactVol(wm.preImpact, 45, 320, 0.90);
             if (vol > 0.02) Sfx.play("iron", vol, 0.86 + Math.random() * 0.14);
@@ -1745,24 +1989,25 @@ window.Physics = (() => {
           b.springTimer = Math.max(0, b.springTimer - dt);
         }
 
-        // Electrified objects do lively little twitchy electric hops!
+        // Electrified objects do little grounded hops ONLY when touching the floor or another body (NEVER float mid-air!)
         if (b.shockTimer > 0) {
           b.shockTimer = Math.max(0, b.shockTimer - dt);
           if (b.invMass > 0 && !b.pinned) {
             wakeBody(b);
             b.shockHopTimer = (b.shockHopTimer || 0) - dt;
-            if (b.shockHopTimer <= 0) {
-              b.shockHopTimer = 0.055 + Math.random() * 0.075;
-              const hopScale = Math.min(1.05, 0.45 + b.shockTimer * 0.72) * Math.min(1.15, 0.55 + b.invMass * 0.85);
-              b.vy = Math.min(b.vy, 16) - (62 + Math.random() * 68) * hopScale;
-              b.vx += (Math.random() - 0.5) * 78 * hopScale;
-              b.omega += (Math.random() - 0.5) * 6.8 * hopScale;
+            if (b.shockHopTimer <= 0 && b.grounded && b.vy > -28) {
+              b.shockHopTimer = 0.14 + Math.random() * 0.12;
+              const hopScale = Math.min(1.0, 0.45 + b.shockTimer * 0.62) * Math.min(1.1, 0.55 + b.invMass * 0.78);
+              b.vy = -(50 + Math.random() * 52) * hopScale;
+              b.vx += (Math.random() - 0.5) * 64 * hopScale;
+              b.omega += (Math.random() - 0.5) * 4.8 * hopScale;
+              b.grounded = false;
               b.preVx = b.vx;
               b.preVy = b.vy;
               b.preOmega = b.omega;
               if (b.type === "ball") {
-                b.squashX = 0.86;
-                b.squashY = 1.16;
+                b.squashX = 0.88;
+                b.squashY = 1.14;
                 b.squashAngle = Math.PI * 0.5;
               }
             }
@@ -1927,6 +2172,15 @@ window.Physics = (() => {
           if (p.y > world.floorY - 1) { p.y = world.floorY - 1; p.vy = -Math.abs(p.vy) * 0.55; }
           if (p.x < 7) { p.x = 7; p.vx = Math.abs(p.vx) * 0.55; }
           if (p.x > world.width - 7) { p.x = world.width - 7; p.vx = -Math.abs(p.vx) * 0.55; }
+        } else if (p.kind === "dust_chip") {
+          const dDrag = Math.pow(0.96, dt * 60);
+          p.vy += world.gravity * 0.78 * dt;
+          p.vx *= dDrag;
+          p.x += p.vx * dt;
+          p.y += p.vy * dt;
+          if (p.y > world.floorY - 1) { p.y = world.floorY - 1; p.vy = -Math.abs(p.vy) * 0.25; p.vx *= 0.65; }
+          if (p.x < 7) { p.x = 7; p.vx = Math.abs(p.vx) * 0.4; }
+          if (p.x > world.width - 7) { p.x = world.width - 7; p.vx = -Math.abs(p.vx) * 0.4; }
         }
       }
       const aliveParticles = [];
@@ -1942,13 +2196,15 @@ window.Physics = (() => {
       wakeBody(b);
       wakeNear(b.x, b.y, 54);
       b.shockTimer = Math.max(b.shockTimer || 0, 0.72 + 0.36 * power);
-      b.shockHopTimer = 0.03 + Math.random() * 0.04;
+      b.shockHopTimer = 0.08 + Math.random() * 0.08;
 
       if (b.invMass > 0 && !b.pinned) {
-        const kick = (195 + 115 * power) * Math.min(1.25, b.invMass * 1.45);
+        const kick = (165 + 95 * power) * Math.min(1.2, b.invMass * 1.35);
         b.vx += dirX * kick;
-        b.vy += dirY * kick - (56 + 30 * power) * Math.min(1.2, b.invMass * 1.4);
-        b.omega += ((hitX - b.x) * dirY - (hitY - b.y) * dirX) * 0.08 * power + (Math.random() - 0.5) * 4.5;
+        // Modest vertical kick without floating mid-air bodies up into space!
+        const lift = b.grounded ? (22 + 12 * power) * Math.min(1.1, b.invMass * 1.3) : 0;
+        b.vy += dirY * kick * 0.55 - lift;
+        b.omega += ((hitX - b.x) * dirY - (hitY - b.y) * dirX) * 0.08 * power + (Math.random() - 0.5) * 4.2;
         b.preVx = b.vx;
         b.preVy = b.vy;
         b.preOmega = b.omega;
@@ -1968,6 +2224,8 @@ window.Physics = (() => {
           igniteCrateAtWorld(b, hitX, hitY);
           igniteCrateAtWorld(b, hitX + (Math.random() - 0.5) * 6, hitY + (Math.random() - 0.5) * 6);
         }
+      } else if (b.type === "rock") {
+        damageRock(b, 460 + 185 * power, 280 + 95 * power, dirX, dirY, false);
       } else if (b.type === "spring") {
         b.springTimer = 0.24;
         Sfx.play("spring", 0.55, 1.25);
@@ -1989,6 +2247,8 @@ window.Physics = (() => {
     world.findBodyAt = findBodyAt;
     world.setPinned = setPinned;
     world.applyFireImpulse = applyFireImpulse;
+    world.applyWindForce = applyWindForce;
+    world.triggerEarthquake = triggerEarthquake;
     world.igniteCrateAtWorld = igniteCrateAtWorld;
     world.zapBody = zapBody;
     world.wakeBody = wakeBody;
