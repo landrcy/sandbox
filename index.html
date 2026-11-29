@@ -25,20 +25,30 @@
         <div class="sidebar-section">
           <div class="section-title">OBJECTS</div>
           <div class="tool-grid">
-            <button class="tool-btn" data-tool="ball" title="Hold &amp; release to place bouncy ball (2)">
+            <button class="tool-btn" data-tool="ball" title="Click &amp; drag to place bouncy ball (2)">
               <canvas class="tool-icon" width="24" height="24" data-icon="ball"></canvas>
               <span>Ball</span>
               <kbd>2</kbd>
             </button>
-            <button id="btn-pot-swap" class="tool-btn swap-btn" data-tool="pot" title="Hold &amp; release to place Pot. Right-click this button to swap Pot / Fire Pot! (3 / 4)">
+            <button id="btn-pot-swap" class="tool-btn swap-btn" data-tool="pot" title="Click &amp; drag to place Pot. Right-click this button to swap Pot / Fire Pot! (3 / 4)">
               <canvas id="pot-corner-icon" class="tool-icon swap-corner-icon" width="24" height="24" data-icon="firepot"></canvas>
               <canvas id="pot-main-icon" class="tool-icon" width="24" height="24" data-icon="pot"></canvas>
               <span id="pot-swap-label">Pot</span>
               <kbd>3</kbd>
             </button>
+            <button class="tool-btn" data-tool="balloon" title="Helium balloon — floats upward, blown by wind, pops on fire/lightning/slams! Uses selected color swatch (B)">
+              <canvas class="tool-icon" width="24" height="24" data-icon="balloon"></canvas>
+              <span>Balloon</span>
+              <kbd>B</kbd>
+            </button>
+            <button class="tool-btn" data-tool="domino" title="Sturdy ivory domino tile — line them up for chain reactions! (D)">
+              <canvas class="tool-icon" width="24" height="24" data-icon="domino"></canvas>
+              <span>Domino</span>
+              <kbd>D</kbd>
+            </button>
           </div>
-          <div class="swatch-group" id="ball-swatches" title="Bouncy ball color">
-            <span class="swatch-label">BALL</span>
+          <div class="swatch-group" id="ball-swatches" title="Ball &amp; Balloon color">
+            <span class="swatch-label">COLOR</span>
             <button class="swatch active" data-color="red" style="--c:#f44c54" title="Coral Red"></button>
             <button class="swatch" data-color="cyan" style="--c:#38c8e8" title="Electric Cyan"></button>
             <button class="swatch" data-color="lime" style="--c:#6ee058" title="Slime Lime"></button>
@@ -51,15 +61,35 @@
         <div class="sidebar-section">
           <div class="section-title">BLOCKS</div>
           <div class="tool-grid">
-            <button class="tool-btn" data-tool="crate" title="Hold &amp; release to place sturdy flammable wooden crate (6)">
+            <button class="tool-btn" data-tool="crate" title="Click &amp; drag to place sturdy flammable wooden crate (6)">
               <canvas class="tool-icon" width="24" height="24" data-icon="crate"></canvas>
               <span>Crate</span>
               <kbd>6</kbd>
             </button>
-            <button class="tool-btn" data-tool="iron" title="Hold &amp; release to place heavy iron block (7)">
+            <button class="tool-btn" data-tool="iron" title="Click &amp; drag to place heavy iron block — conducts lightning &amp; pulled by Magnets (7)">
               <canvas class="tool-icon" width="24" height="24" data-icon="iron"></canvas>
               <span>Iron</span>
               <kbd>7</kbd>
+            </button>
+            <button class="tool-btn" data-tool="tnt" title="Explosive TNT crate — fire lights fuse (water defuses!), lightning or hard slam detonates instantly! (T)">
+              <canvas class="tool-icon" width="24" height="24" data-icon="tnt"></canvas>
+              <span>TNT</span>
+              <kbd>T</kbd>
+            </button>
+            <button class="tool-btn" data-tool="glass" title="Translucent crystal glass block — cracks and shatters into glittering shards! (C)">
+              <canvas class="tool-icon" width="24" height="24" data-icon="glass"></canvas>
+              <span>Glass</span>
+              <kbd>C</kbd>
+            </button>
+            <button class="tool-btn" data-tool="ice" title="Slippery frosted ice block — floats in water, melts into real water from fire, shatters on hard slams! (I)">
+              <canvas class="tool-icon" width="24" height="24" data-icon="ice"></canvas>
+              <span>Ice</span>
+              <kbd>I</kbd>
+            </button>
+            <button class="tool-btn" data-tool="magnet" title="Horseshoe magnet — pulls Iron, Springs &amp; Magnets! Zap with Lightning to supercharge! (N)">
+              <canvas class="tool-icon" width="24" height="24" data-icon="magnet"></canvas>
+              <span>Magnet</span>
+              <kbd>N</kbd>
             </button>
           </div>
         </div>
@@ -73,19 +103,19 @@
               <span>Ramp</span>
               <kbd>9</kbd>
             </button>
-          </div>
-        </div>
-
-        <!-- SECTION: MISCELLANEOUS -->
-        <div class="sidebar-section">
-          <div class="section-title">MISC</div>
-          <div class="tool-grid">
-            <button class="tool-btn" data-tool="spring" title="Hold &amp; release to place bouncy coil spring pad (8)">
+            <button class="tool-btn" data-tool="spring" title="Click &amp; drag to place bouncy coil spring pad (8)">
               <canvas class="tool-icon" width="24" height="24" data-icon="spring"></canvas>
               <span>Spring</span>
               <kbd>8</kbd>
             </button>
-            <button class="tool-btn" data-tool="fireball" title="Fire aura around cursor — whip fast &amp; slow down to launch firebolts! (5)">
+          </div>
+        </div>
+
+        <!-- SECTION: POWERS -->
+        <div class="sidebar-section">
+          <div class="section-title">POWERS</div>
+          <div class="tool-grid">
+            <button class="tool-btn" data-tool="fireball" title="Click &amp; hold to unleash fire — whip &amp; slow down or release to throw firebolts! (5)">
               <canvas class="tool-icon" width="24" height="24" data-icon="fireball"></canvas>
               <span>Fireball</span>
               <kbd>5</kbd>
@@ -109,6 +139,11 @@
               <canvas class="tool-icon" width="24" height="24" data-icon="earth"></canvas>
               <span>Earth</span>
               <kbd>R</kbd>
+            </button>
+            <button class="tool-btn" data-tool="blackhole" title="Left-click: swirling Black Hole pulls &amp; orbits everything (release to slingshot!) · Right-click: White Hole blast! (V)">
+              <canvas class="tool-icon" width="24" height="24" data-icon="blackhole"></canvas>
+              <span>Black Hole</span>
+              <kbd>V</kbd>
             </button>
           </div>
         </div>
@@ -151,7 +186,7 @@
     <main id="stage-wrap">
       <canvas id="game"></canvas>
       <div id="hint-banner">
-        CLICK to place &amp; fling · <kbd>5</kbd> Fire · <kbd>W</kbd> Water · <kbd>E</kbd> Lightning · <kbd>Q</kbd> Wind · <kbd>R</kbd> Earth · <kbd>L</kbd> lamp
+        CLICK to place &amp; fling · <kbd>T</kbd> TNT · <kbd>C</kbd> Glass · <kbd>I</kbd> Ice · <kbd>N</kbd> Magnet · <kbd>B</kbd> Balloon · <kbd>D</kbd> Domino · <kbd>V</kbd> Black Hole · <kbd>L</kbd> lamp
       </div>
     </main>
   </div>

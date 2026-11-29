@@ -28,10 +28,11 @@
   let world = null;
   let activeTool = "grab";
   let potVariant = "pot";
-  const PLACEABLE_TOOLS = new Set(["ball", "pot", "firepot", "crate", "iron", "spring"]);
+  const PLACEABLE_TOOLS = new Set(["ball", "pot", "firepot", "balloon", "domino", "crate", "iron", "tnt", "glass", "ice", "magnet", "spring"]);
   let ballColor = "red";
   const BALL_COLORS = ["red", "cyan", "lime", "purple"];
   let nextBallColor = "red";
+  let nextPipSeed = 0;
   let lampOn = true;
   let slowMo = false;
   let paused = false;
@@ -118,6 +119,11 @@
   let nextRockSeed = 0;
   let earthQuakeCooldown = 0;
   const earthCracks = [];
+
+  // Black Hole / White Hole power state (`V`: LMB swirling singularity pull, RMB White Hole blast!)
+  const bhParticles = [];
+  let bhParticleAccum = 0;
+  let bhSfxCooldown = 0;
 
   // =========================================================================
   // UNLIMITED ONE-BODY EULERIAN PIXEL-ART WATER ENGINE (ZERO LAG, NO CAP!)
@@ -322,6 +328,14 @@
       };
       world.onFireExplosion = (ex, ey) => {
         spawnFirePotExplosion(ex, ey);
+      };
+      world.onTNTExplosion = (ex, ey) => {
+        spawnTNTExplosion(ex, ey);
+      };
+      world.onIceMelt = (mx, my, drops = 1) => {
+        for (let d = 0; d < drops; d++) {
+          pourWaterAt(mx + (Math.random() - 0.5) * 10, my + (Math.random() - 0.5) * 8, false);
+        }
       };
       world.isWaterAt = (wx, wy) => isWaterNearWorld(wx, wy);
       world.onSteam = (wx, wy) => spawnSteamPuff(wx, wy);
@@ -667,6 +681,24 @@
     }
 
     // Ambient fireplace crackle/roar scaled smoothly with dt!
+    // Also let hot 2D flames melt Ice into real water, light TNT fuses, and pop Balloons!
+    if (totalHeatEnergy > 30 && heatA && fireCanvas) {
+      const fw = fireCanvas.width;
+      const fh = fireCanvas.height;
+      for (const b of world.bodies) {
+        if (b.dead) continue;
+        if (b.type !== "ice" && b.type !== "tnt" && b.type !== "balloon") continue;
+        const bx = Math.max(0, Math.min(fw - 1, Math.round(b.x)));
+        const by = Math.max(0, Math.min(fh - 1, Math.round(b.y)));
+        const hv = heatA[by * fw + bx];
+        if (hv > 52) {
+          if (b.type === "ice") world.meltIce(b, (hv / 255) * 44 * dt);
+          else if (b.type === "tnt") world.igniteTNT(b, 0.85);
+          else if (b.type === "balloon") world.popBalloon(b);
+        }
+      }
+    }
+
     let burnPixels = 0;
     let firePots = 0;
     for (const b of world.bodies) {
@@ -1572,12 +1604,17 @@
           b.sleepTimer = 0;
         }
         const buoy =
+          b.type === "balloon" ? 2.10 :
           b.type === "ball" ? 1.85 :
           b.type === "crate" ? 1.58 :
+          b.type === "tnt" ? 1.48 :
+          b.type === "ice" ? 1.22 :
+          b.type === "domino" ? 1.12 :
           (b.type === "pot" || b.type === "firepot") ? 1.15 :
           b.type === "spring" ? 0.85 :
+          b.type === "glass" ? 0.62 :
           b.type === "rock" ? 0.40 :
-          b.type === "iron" ? 0.30 : 1.15;
+          (b.type === "iron" || b.type === "magnet") ? 0.30 : 1.15;
 
         if (grav > 0) {
           b.vy -= grav * buoy * submersion * dt;
@@ -2314,8 +2351,8 @@
       zappedSet.add(hitBody);
       world.zapBody(hitBody, tx, ty, ux, uy, power);
 
-      // Conductive Iron blocks chain lightning to up to 3 nearby objects!
-      if (hitBody.type === "iron" && depth < 2) {
+      // Conductive Iron & Magnet blocks chain lightning to up to 3 nearby objects!
+      if ((hitBody.type === "iron" || hitBody.type === "magnet") && depth < 2) {
         let chained = 0;
         const candidates = [];
         for (const other of world.bodies) {
@@ -2903,6 +2940,268 @@
     ctx.restore();
   }
 
+  function spawnTNTExplosion(ex, ey) {
+    // Huge layered 2D fire blast + radial flying firebolts
+    injectHeat(ex, ey, 34, 255, 0, -2.5);
+    for (let k = 0; k < 10; k++) {
+      const a = (k / 10) * Math.PI * 2 + Math.random() * 0.4;
+      const spd = 160 + Math.random() * 210;
+      injectHeat(ex + Math.cos(a) * 14, ey + Math.sin(a) * 14, 16, 255, Math.cos(a) * 4.5, Math.sin(a) * 4.5 - 1.5);
+      fireBolts.push({
+        x: ex + Math.cos(a) * 6,
+        y: ey + Math.sin(a) * 6,
+        vx: Math.cos(a) * spd,
+        vy: Math.sin(a) * spd - 55,
+        r: 4.5 + Math.random() * 2.5,
+        life: 0.28 + Math.random() * 0.24,
+        maxLife: 0.52,
+        power: 1.35,
+        bounces: 0,
+      });
+    }
+    // Huge tsunami wave push across nearby water!
+    if (hasWater && waterMass && waterVx) {
+      const minX = 3;
+      const maxX = Math.min(wfW - 4, (world.width - 7) >> 1);
+      const minY = 3;
+      const maxY = Math.min(wfH - 2, (world.floorY - 1) >> 1);
+      const cx = ex * 0.5;
+      const cy = ey * 0.5;
+      const rad = 82;
+      for (let gy = Math.max(minY, Math.floor(cy - rad)); gy <= Math.min(maxY, Math.ceil(cy + rad)); gy++) {
+        const ro = gy * wfW;
+        for (let gx = Math.max(minX, Math.floor(cx - rad)); gx <= Math.min(maxX, Math.ceil(cx + rad)); gx++) {
+          const idx = ro + gx;
+          if (waterMass[idx] < 0.05 || solidMask[idx]) continue;
+          const dx = gx - cx;
+          const dy = gy - cy;
+          const dist = Math.hypot(dx, dy);
+          if (dist > rad) continue;
+          const fall = 1 - dist / rad;
+          const dir = dx >= 0 ? 1 : -1;
+          const nv = waterVx[idx] + dir * 2.9 * fall;
+          waterVx[idx] = nv > 3.0 ? 3.0 : nv < -3.0 ? -3.0 : nv;
+          if (Math.random() < 0.04 * fall) spawnSteamPuff(gx * 2 + 1, gy * 2 + 1);
+        }
+      }
+    }
+  }
+
+  // =========================================================================
+  // MAGNETIC FIELD LINES & BLACK HOLE / WHITE HOLE POWER (`V`)
+  // =========================================================================
+  function renderMagnetLinks() {
+    if (!world || !world.magnetLinks || world.magnetLinks.length === 0) return;
+    ctx.save();
+    for (const lk of world.magnetLinks) {
+      const dx = lk.x2 - lk.x1;
+      const dy = lk.y2 - lk.y1;
+      const dist = Math.hypot(dx, dy);
+      if (dist < 10) continue;
+      const steps = Math.max(3, Math.floor(dist / 6));
+      const phase = (auraClock * (lk.boosted ? 22 : 12)) % 1;
+      for (let s = 0; s < steps; s++) {
+        const u = ((s + (1 - phase)) / steps) % 1;
+        const px = Math.round(lk.x1 + dx * u);
+        const py = Math.round(lk.y1 + dy * u);
+        ctx.fillStyle = lk.boosted ? (s % 2 === 0 ? "#74ecff" : "#e288ff") : (s % 2 === 0 ? "#ff6872" : "#6caeff");
+        ctx.globalAlpha = 0.72;
+        ctx.fillRect(px, py, 1, 1);
+      }
+    }
+    ctx.restore();
+  }
+
+  function updateBlackHoleSystem(dt) {
+    if (bhSfxCooldown > 0) bhSfxCooldown = Math.max(0, bhSfxCooldown - dt);
+
+    for (let i = bhParticles.length - 1; i >= 0; i--) {
+      const p = bhParticles[i];
+      p.life -= dt;
+      if (p.life <= 0) {
+        bhParticles.splice(i, 1);
+        continue;
+      }
+      if (p.repel) {
+        p.rad += p.speed * dt;
+        p.ang += p.angVel * dt;
+      } else {
+        p.rad = Math.max(3, p.rad - p.speed * dt);
+        p.ang += p.angVel * dt;
+      }
+      p.x = p.cx + Math.cos(p.ang) * p.rad;
+      p.y = p.cy + Math.sin(p.ang) * p.rad;
+    }
+
+    if (activeTool !== "blackhole" || !pointer.inside || !pointer.down) return;
+    if (pointer.button !== 0 && pointer.button !== 2) return;
+
+    const isRepel = pointer.button === 2;
+    const radius = 225;
+    world.applyGravityWell(pointer.x, pointer.y, radius, isRepel ? 1680 : 1420, dt, isRepel);
+
+    // Pull or blast water waves toward/away from the singularity!
+    if (hasWater && waterMass && waterVx) {
+      const minX = 3;
+      const maxX = Math.min(wfW - 4, (world.width - 7) >> 1);
+      const minY = 3;
+      const maxY = Math.min(wfH - 2, (world.floorY - 1) >> 1);
+      const cx = pointer.x * 0.5;
+      const cy = pointer.y * 0.5;
+      const wRad = 86;
+      const x0 = Math.max(minX, Math.floor(cx - wRad));
+      const x1 = Math.min(maxX, Math.ceil(cx + wRad));
+      const y0 = Math.max(minY, Math.floor(cy - wRad));
+      const y1 = Math.min(maxY, Math.ceil(cy + wRad));
+      for (let gy = y0; gy <= y1; gy++) {
+        const dy = gy + 0.5 - cy;
+        const ro = gy * wfW;
+        for (let gx = x0; gx <= x1; gx++) {
+          const idx = ro + gx;
+          if (waterMass[idx] < 0.04 || solidMask[idx]) continue;
+          const dx = gx + 0.5 - cx;
+          const dist = Math.hypot(dx, dy);
+          if (dist > wRad || dist < 1) continue;
+          const fall = 1 - dist / wRad;
+          const pushX = (isRepel ? (dx / dist) * 3.0 : (-dx / dist) * 2.4) * fall * dt * 18;
+          const nv = waterVx[idx] + pushX;
+          waterVx[idx] = nv > 3.0 ? 3.0 : nv < -3.0 ? -3.0 : nv;
+        }
+      }
+    }
+
+    // Bend 2D fire & firebolts into the Black Hole (or scatter with White Hole!)
+    if (flowX && flowY && fireCanvas) {
+      const fw = fireCanvas.width;
+      const fh = fireCanvas.height;
+      const fRad = 78;
+      const x0 = Math.max(7, Math.floor(pointer.x - fRad));
+      const x1 = Math.min(fw - 8, Math.ceil(pointer.x + fRad));
+      const y0 = Math.max(7, Math.floor(pointer.y - fRad));
+      const y1 = Math.min(Math.min(fh - 2, world.floorY) - 1, Math.ceil(pointer.y + fRad));
+      for (let y = y0; y <= y1; y += 2) {
+        const dy = y - pointer.y;
+        const ro = y * fw;
+        for (let x = x0; x <= x1; x += 2) {
+          const dx = x - pointer.x;
+          const dist = Math.hypot(dx, dy);
+          if (dist > fRad || dist < 2) continue;
+          const fall = 1 - dist / fRad;
+          const invD = 1 / dist;
+          const afx = isRepel ? dx * invD * 4.0 * fall : (-dx * invD * 2.8 - dy * invD * 2.2) * fall;
+          const afy = isRepel ? dy * invD * 4.0 * fall : (-dy * invD * 2.8 + dx * invD * 2.2) * fall;
+          const idx = ro + x;
+          flowX[idx] = Math.max(-5, Math.min(5, flowX[idx] + afx * 0.5));
+          flowY[idx] = Math.max(-5, Math.min(5, flowY[idx] + afy * 0.5));
+        }
+      }
+    }
+
+    for (const fb of fireBolts) {
+      const dx = fb.x - pointer.x;
+      const dy = fb.y - pointer.y;
+      const dist = Math.hypot(dx, dy);
+      if (dist > radius || dist < 2) continue;
+      const fall = 1 - dist / radius;
+      const invD = 1 / dist;
+      if (isRepel) {
+        fb.vx += dx * invD * 1100 * fall * dt;
+        fb.vy += dy * invD * 1100 * fall * dt;
+      } else {
+        fb.vx += (-dx * invD * 860 - dy * invD * 640) * fall * dt;
+        fb.vy += (-dy * invD * 860 + dx * invD * 640) * fall * dt;
+      }
+    }
+
+    bhParticleAccum += dt * (isRepel ? 52 : 68);
+    while (bhParticleAccum >= 1) {
+      bhParticleAccum -= 1;
+      const ang = Math.random() * Math.PI * 2;
+      const rad = isRepel ? (8 + Math.random() * 14) : (26 + Math.random() * 105);
+      bhParticles.push({
+        cx: pointer.x,
+        cy: pointer.y,
+        ang,
+        rad,
+        angVel: isRepel ? (Math.random() - 0.5) * 4 : (4.5 + Math.random() * 5.5),
+        speed: isRepel ? (210 + Math.random() * 160) : (95 + Math.random() * 95),
+        x: pointer.x + Math.cos(ang) * rad,
+        y: pointer.y + Math.sin(ang) * rad,
+        repel: isRepel,
+        life: 0.28 + Math.random() * 0.24,
+        maxLife: 0.52,
+        tone: Math.floor(Math.random() * 3),
+      });
+    }
+
+    if (bhSfxCooldown <= 0) {
+      if (isRepel) Sfx.play("fire_whoosh", 0.36, 1.32 + Math.random() * 0.14);
+      else Sfx.play("fire_rumble", 0.42, 0.52 + Math.random() * 0.08);
+      bhSfxCooldown = 0.28;
+    }
+  }
+
+  function renderBlackHole() {
+    if (!world) return;
+    if (bhParticles.length > 0) {
+      ctx.save();
+      for (const p of bhParticles) {
+        const alpha = Math.min(0.95, (p.life / p.maxLife) * 1.2);
+        ctx.globalAlpha = alpha;
+        const col = p.repel
+          ? (p.tone === 0 ? "#ffffff" : p.tone === 1 ? "#ffe8a4" : "#9ceeff")
+          : (p.tone === 0 ? "#f2a4ff" : p.tone === 1 ? "#b844f0" : "#ffffff");
+        ctx.fillStyle = col;
+        ctx.fillRect(Math.round(p.x), Math.round(p.y), p.tone === 2 ? 2 : 1, 1);
+      }
+      ctx.restore();
+    }
+
+    if (activeTool === "blackhole" && pointer.inside) {
+      const ix = Math.round(pointer.x);
+      const iy = Math.round(pointer.y);
+      ctx.save();
+      if (pointer.down && (pointer.button === 0 || pointer.button === 2)) {
+        const isRepel = pointer.button === 2;
+        const pulse = Math.sin(auraClock * 18) * 1.5;
+        const r = Math.round((isRepel ? 10 : 11) + pulse);
+        // Outer glowing accretion ring
+        for (let a = 0; a < 24; a++) {
+          const ang = (a / 24) * Math.PI * 2 + auraClock * (isRepel ? -9 : 9);
+          const rx = Math.round(ix + Math.cos(ang) * (r + 3));
+          const ry = Math.round(iy + Math.sin(ang) * (r + 3));
+          ctx.fillStyle = isRepel ? (a % 2 === 0 ? "#ffffff" : "#ffe078") : (a % 3 === 0 ? "#ffffff" : a % 2 === 0 ? "#e27cff" : "#8626d8");
+          ctx.fillRect(rx, ry, 2, 2);
+        }
+        // Core event horizon (pitch black for Black Hole, blazing white for White Hole!)
+        for (let dy = -r; dy <= r; dy++) {
+          const span = Math.floor(Math.sqrt(Math.max(0, r * r - dy * dy)));
+          ctx.fillStyle = isRepel ? "#ffffff" : "#07030c";
+          ctx.fillRect(ix - span, iy + dy, span * 2 + 1, 1);
+        }
+        // Inner crisp rim highlight
+        ctx.fillStyle = isRepel ? "#ffe896" : "#c64cf4";
+        ctx.fillRect(ix - r, iy, 1, 2);
+        ctx.fillRect(ix + r, iy - 1, 1, 2);
+        ctx.fillRect(ix - 1, iy - r, 2, 1);
+        ctx.fillRect(ix, iy + r, 2, 1);
+      } else {
+        // Subtle cosmic reticle on hover before clicking
+        ctx.fillStyle = "rgba(216, 122, 255, 0.85)";
+        ctx.fillRect(ix - 6, iy, 3, 1);
+        ctx.fillRect(ix + 4, iy, 3, 1);
+        ctx.fillRect(ix, iy - 6, 1, 3);
+        ctx.fillRect(ix, iy + 4, 1, 3);
+        ctx.fillStyle = "#0b0514";
+        ctx.fillRect(ix - 2, iy - 2, 5, 5);
+        ctx.fillStyle = "#f2b8ff";
+        ctx.fillRect(ix - 1, iy - 1, 1, 1);
+        ctx.fillRect(ix + 1, iy + 1, 1, 1);
+      }
+      ctx.restore();
+    }
+  }
+
   function getLampPos() {
     return {
       x: Math.round(world.width * 0.5),
@@ -2949,6 +3248,26 @@
           radius: (26 + scale * 86) * flicker,
           strength: (0.42 + scale * 0.92) * flicker,
         });
+      } else if (b.type === "tnt" && b.fuseTimer > 0) {
+        const flicker = 1 + Math.sin(auraClock * 32 + b.id) * 0.16;
+        lights.push({
+          kind: "fire",
+          x: b.x,
+          y: b.y - 12,
+          z: 34,
+          radius: 74 * flicker,
+          strength: 1.05 * flicker,
+        });
+      } else if (b.type === "magnet" && b.magBoostTimer > 0) {
+        const flicker = 1 + Math.sin(auraClock * 26 + b.id) * 0.12;
+        lights.push({
+          kind: "electric",
+          x: b.x,
+          y: b.y,
+          z: 36,
+          radius: 76 * flicker,
+          strength: 0.95 * flicker,
+        });
       }
     }
 
@@ -2987,6 +3306,17 @@
         z: 34,
         radius: (charging ? 74 : 46) * flicker,
         strength: (charging ? 1.05 : 0.62) * flicker,
+      });
+    } else if (activeTool === "blackhole" && pointer.inside && pointer.down && (pointer.button === 0 || pointer.button === 2)) {
+      const isRepel = pointer.button === 2;
+      const flicker = 1 + Math.sin(auraClock * 24) * 0.10;
+      lights.push({
+        kind: isRepel ? "fire" : "electric",
+        x: pointer.x,
+        y: pointer.y,
+        z: 42,
+        radius: (isRepel ? 140 : 112) * flicker,
+        strength: (isRepel ? 1.45 : 1.05) * flicker,
       });
     }
 
@@ -3355,6 +3685,44 @@
         ...extra,
       });
     }
+    if (type === "balloon") {
+      return world.addBody({
+        type: "balloon", shape: "circle", x, y, r: 10.5, mass: 0.35,
+        restitution: 0.72, friction: 0.25, color: extra.color || pickBallColor(), ...extra,
+      });
+    }
+    if (type === "domino") {
+      return world.addBody({
+        type: "domino", shape: "box", x, y, w: 10, h: 32, mass: 1.15,
+        restitution: 0.08, friction: 0.72,
+        pipSeed: extra.pipSeed !== undefined ? extra.pipSeed : Math.floor(Math.random() * 4),
+        ...extra,
+      });
+    }
+    if (type === "tnt") {
+      return world.addBody({
+        type: "tnt", shape: "box", x, y, w: 28, h: 28, mass: 2.0,
+        restitution: 0.10, friction: 0.76, hp: 200, ...extra,
+      });
+    }
+    if (type === "glass") {
+      return world.addBody({
+        type: "glass", shape: "box", x, y, w: 28, h: 28, mass: 1.4,
+        restitution: 0.08, friction: 0.42, hp: 150, ...extra,
+      });
+    }
+    if (type === "ice") {
+      return world.addBody({
+        type: "ice", shape: "box", x, y, w: 28, h: 28, mass: 1.6,
+        restitution: 0.10, friction: 0.03, hp: 210, ...extra,
+      });
+    }
+    if (type === "magnet") {
+      return world.addBody({
+        type: "magnet", shape: "box", x, y, w: 26, h: 26, mass: 4.4,
+        restitution: 0.08, friction: 0.78, ...extra,
+      });
+    }
     return null;
   }
 
@@ -3379,6 +3747,7 @@
     lightningAim = null;
     windStreaks.length = 0;
     earthCracks.length = 0;
+    bhParticles.length = 0;
     if (waterMass) waterMass.fill(0);
     if (waterVx) waterVx.fill(0);
     if (waterFall) waterFall.fill(0);
@@ -3525,6 +3894,18 @@
       Sprites.drawLitIron(ctx, b.x, b.y, b.angle, light);
     } else if (b.type === "rock") {
       Sprites.drawLitRock(ctx, b.x, b.y, b.angle, b.damageStage, b.rockSeed, light);
+    } else if (b.type === "balloon") {
+      Sprites.drawLitBalloon(ctx, b.x, b.y, b.angle, b.color, light, world.simTime, b.vx);
+    } else if (b.type === "domino") {
+      Sprites.drawLitDomino(ctx, b.x, b.y, b.angle, b.pipSeed, light);
+    } else if (b.type === "tnt") {
+      Sprites.drawLitTNT(ctx, b.x, b.y, b.angle, b.fuseTimer, light, world.simTime);
+    } else if (b.type === "glass") {
+      Sprites.drawLitGlass(ctx, b.x, b.y, b.angle, b.damageStage, light);
+    } else if (b.type === "ice") {
+      Sprites.drawLitIce(ctx, b.x, b.y, b.angle, b.damageStage, light);
+    } else if (b.type === "magnet") {
+      Sprites.drawLitMagnet(ctx, b.x, b.y, b.angle, b.magBoostTimer > 0, light);
     } else if (b.type === "spring") {
       Sprites.drawLitSpring(ctx, b.x, b.y, b.angle, b.springTimer > 0, light);
     }
@@ -3572,6 +3953,10 @@
       } else if (p.kind === "dust_chip") {
         const col = p.tone === 0 ? "#a49ba2" : p.tone === 1 ? "#746d7a" : "#8c6244";
         ctx.fillStyle = col;
+        ctx.fillRect(Math.round(p.x), Math.round(p.y), p.size, p.size);
+      } else if (p.kind === "rubber_pop") {
+        const pal = Sprites.BALL_PALETTES[p.color] || Sprites.BALL_PALETTES.red;
+        ctx.fillStyle = p.size > 1 ? pal.base : pal.spec;
         ctx.fillRect(Math.round(p.x), Math.round(p.y), p.size, p.size);
       }
       ctx.restore();
@@ -3695,19 +4080,31 @@
     ctx.globalAlpha = 0.56;
     if (tool === "ball") {
       Sprites.drawDitheredBall(ctx, x, y, 11, 1, 1, 0, color || "red", previewLight);
+    } else if (tool === "balloon") {
+      Sprites.drawLitBalloon(ctx, x, y, 0, color || "red", previewLight, world.simTime, 0);
+    } else if (tool === "domino") {
+      Sprites.drawLitDomino(ctx, x, y, 0, nextPipSeed, previewLight);
     } else if (tool === "pot" || tool === "firepot") {
       Sprites.drawLitPot(ctx, x, y, 0, 0, previewLight, tool === "firepot", world.simTime);
     } else if (tool === "crate") {
       Sprites.drawLitCrate(ctx, x, y, 0, null, previewLight, world.simTime);
     } else if (tool === "iron") {
       Sprites.drawLitIron(ctx, x, y, 0, previewLight);
+    } else if (tool === "tnt") {
+      Sprites.drawLitTNT(ctx, x, y, 0, 0, previewLight, world.simTime);
+    } else if (tool === "glass") {
+      Sprites.drawLitGlass(ctx, x, y, 0, 0, previewLight);
+    } else if (tool === "ice") {
+      Sprites.drawLitIce(ctx, x, y, 0, 0, previewLight);
+    } else if (tool === "magnet") {
+      Sprites.drawLitMagnet(ctx, x, y, 0, false, previewLight);
     } else if (tool === "spring") {
       Sprites.drawLitSpring(ctx, x, y, 0, false, previewLight);
     }
 
     // Crisp corner bracket reticle around hover preview bounds
-    const hw = tool === "ball" ? 13 : tool === "spring" ? 18 : 16;
-    const hh = tool === "ball" ? 13 : tool === "spring" ? 10 : 16;
+    const hw = tool === "ball" || tool === "balloon" ? 13 : tool === "domino" ? 7 : tool === "spring" ? 18 : tool === "magnet" ? 15 : 16;
+    const hh = tool === "ball" || tool === "balloon" ? 13 : tool === "domino" ? 18 : tool === "spring" ? 10 : tool === "magnet" ? 15 : 16;
     const ix = Math.round(x);
     const iy = Math.round(y);
     ctx.globalAlpha = 0.85;
@@ -3757,8 +4154,10 @@
     renderSimulatedFireHeatMap();
     renderParticles(true);
     renderLightning();
+    renderMagnetLinks();
     renderWind();
     renderEarth();
+    renderBlackHole();
     renderDragTether();
     renderRampDraft();
     renderPlacePreview(lights);
@@ -3824,7 +4223,7 @@
       }
     }
     activeTool = tool;
-    if (tool === "ball") nextBallColor = pickBallColor();
+    if (tool === "ball" || tool === "balloon") nextBallColor = pickBallColor();
     document.querySelectorAll(".tool-btn").forEach((btn) => {
       btn.classList.toggle("active", btn.dataset.tool === tool);
     });
@@ -3865,7 +4264,7 @@
     pointer.down = true;
     pointer.button = e.button;
 
-    if ((e.button === 2 && activeTool !== "water" && activeTool !== "wind" && activeTool !== "earth") || activeTool === "erase") {
+    if ((e.button === 2 && activeTool !== "water" && activeTool !== "wind" && activeTool !== "earth" && activeTool !== "blackhole") || activeTool === "erase") {
       eraseWaterNear(x, y, 16);
       const hit = world.findBodyAt(x, y);
       if (hit) world.removeBody(hit);
@@ -3908,8 +4307,11 @@
         });
       }
       const hit = world.findBodyAt(x, y);
-      if (hit && hit.type === "crate") {
-        world.igniteCrateAtWorld(hit, x, y);
+      if (hit) {
+        if (hit.type === "crate") world.igniteCrateAtWorld(hit, x, y);
+        else if (hit.type === "tnt") world.igniteTNT(hit, 0.85);
+        else if (hit.type === "balloon") world.popBalloon(hit);
+        else if (hit.type === "ice") world.meltIce(hit, 28);
       }
       return;
     }
@@ -3949,6 +4351,13 @@
       return;
     }
 
+    if (activeTool === "blackhole") {
+      if (e.button === 2) Sfx.play("fire_whoosh", 0.38, 1.32);
+      else Sfx.play("fire_rumble", 0.44, 0.52);
+      bhSfxCooldown = 0.24;
+      return;
+    }
+
     if (activeTool === "earth") {
       if (e.button === 2) {
         triggerEarthquakePulse(x);
@@ -3982,9 +4391,15 @@
 
     // Click -> spawn right at the hovered preview spot & immediately grab/drag/fling!
     if (PLACEABLE_TOOLS.has(activeTool)) {
-      const extra = activeTool === "ball" ? { color: ballColor === "random" ? nextBallColor : ballColor } : {};
+      const extra =
+        (activeTool === "ball" || activeTool === "balloon")
+          ? { color: ballColor === "random" ? nextBallColor : ballColor }
+          : activeTool === "domino"
+            ? { pipSeed: nextPipSeed }
+            : {};
       const created = spawnObject(activeTool, x, y, extra);
-      if (activeTool === "ball") nextBallColor = pickBallColor();
+      if (activeTool === "ball" || activeTool === "balloon") nextBallColor = pickBallColor();
+      if (activeTool === "domino") nextPipSeed = (nextPipSeed + 1) % 4;
       if (created) {
         startGrab(created, x, y);
       }
@@ -3997,7 +4412,7 @@
     pointer.y = y;
     pointer.inside = true;
 
-    if (pointer.down && ((pointer.button === 2 && activeTool !== "water" && activeTool !== "wind" && activeTool !== "earth") || activeTool === "erase")) {
+    if (pointer.down && ((pointer.button === 2 && activeTool !== "water" && activeTool !== "wind" && activeTool !== "earth" && activeTool !== "blackhole") || activeTool === "erase")) {
       eraseWaterNear(x, y, 16);
       const hit = world.findBodyAt(x, y);
       if (hit) world.removeBody(hit);
@@ -4078,8 +4493,9 @@
     sw.addEventListener("click", () => {
       Sfx.unlock();
       ballColor = sw.dataset.color;
+      nextBallColor = pickBallColor();
       document.querySelectorAll(".swatch").forEach((s) => s.classList.toggle("active", s === sw));
-      setTool("ball");
+      if (activeTool !== "balloon") setTool("ball");
     });
   });
 
@@ -4126,8 +4542,10 @@
         damageStage: b.damageStage || 0,
         onFire: !!b.onFire,
       };
-      if (b.type === "ball") entry.color = b.color;
+      if (b.type === "ball" || b.type === "balloon") entry.color = b.color;
       if (b.type === "rock") entry.rockSeed = b.rockSeed || 0;
+      if (b.type === "domino") entry.pipSeed = b.pipSeed || 0;
+      if (b.type === "tnt" && b.fuseTimer > 0) entry.fuseTimer = +b.fuseTimer.toFixed(2);
       if (b.type === "ramp") {
         entry.w = +b.w.toFixed(2);
         entry.h = +b.h.toFixed(2);
@@ -4158,6 +4576,7 @@
     lightningAim = null;
     windStreaks.length = 0;
     earthCracks.length = 0;
+    bhParticles.length = 0;
     if (waterMass) waterMass.fill(0);
     if (waterVx) waterVx.fill(0);
     if (waterFall) waterFall.fill(0);
@@ -4207,6 +4626,8 @@
           hp: it.hp,
           onFire: it.onFire,
           rockSeed: it.rockSeed,
+          pipSeed: it.pipSeed,
+          fuseTimer: it.fuseTimer || 0,
         });
       }
       if (!b) continue;
@@ -4347,6 +4768,20 @@
     "Q": "wind",
     "r": "earth",
     "R": "earth",
+    "b": "balloon",
+    "B": "balloon",
+    "d": "domino",
+    "D": "domino",
+    "t": "tnt",
+    "T": "tnt",
+    "c": "glass",
+    "C": "glass",
+    "i": "ice",
+    "I": "ice",
+    "n": "magnet",
+    "N": "magnet",
+    "v": "blackhole",
+    "V": "blackhole",
   };
 
   window.addEventListener("keydown", (e) => {
@@ -4386,6 +4821,7 @@
       updateLightningSystem(dt);
       updateWindSystem(dt);
       updateEarthSystem(dt);
+      updateBlackHoleSystem(dt);
       world.step(dt, dragState);
     }
 

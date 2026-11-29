@@ -1232,6 +1232,637 @@ window.Sprites = (() => {
   })();
 
   // =========================================================================
+  // 5C. 3D NORMAL-MAPPED EXPLOSIVE TNT CRATE (28x28)
+  // =========================================================================
+  const TNT_RED_RAMP = [
+    [98, 18, 28],
+    [154, 28, 36],
+    [206, 44, 44],
+    [244, 78, 62],
+    [255, 142, 114],
+  ];
+  const TNT_LABEL_PIXELS = (() => {
+    // Crisp 3x5 pixel letters "T N T" centered inside the red band (x=7..20, y=11..15)
+    const rows = [
+      "111.1..1.111",
+      ".1..11.1..1.",
+      ".1..1.11..1.",
+      ".1..1..1..1.",
+      ".1..1..1..1.",
+    ];
+    const set = new Set();
+    for (let ry = 0; ry < rows.length; ry++) {
+      for (let rx = 0; rx < rows[ry].length; rx++) {
+        if (rows[ry][rx] === "1") set.add((11 + ry) * 28 + (8 + rx));
+      }
+    }
+    return set;
+  })();
+  const tntCache = new Map();
+
+  function drawLitTNT(ctx, x, y, angle, fuseTimer, light, simTime) {
+    const { lx, ly, lz, intensity } = toLocalLight(light, angle);
+    const blink = fuseTimer > 0 && Math.sin(simTime * (18 + (1 - Math.min(1, fuseTimer)) * 38)) > 0.1 ? 1 : 0;
+    const key = `${blink}|${Math.round(lx * 6)},${Math.round(ly * 6)},${Math.round(Math.min(1.35, intensity) * 10)}`;
+
+    const cached = cacheGetOrSet(tntCache, key, 192, () => {
+      const s = 28;
+      const { c, ctx: tctx } = makeCanvas(s, s);
+      const img = tctx.createImageData(s, s);
+      const data = img.data;
+      const intScale = Math.min(1.22, 0.28 + intensity * 0.86);
+
+      for (let py = 0; py < s; py++) {
+        for (let px = 0; px < s; px++) {
+          const i = py * s + px;
+          const off = i << 2;
+          const p = crateNormals[i];
+          let rgb;
+
+          if (p.border) {
+            rgb = CRATE_OUTLINE_RGB;
+          } else if (blink && (px > 1 && px < s - 2 && py > 1 && py < s - 2)) {
+            rgb = TNT_LABEL_PIXELS.has(i) ? [255, 255, 255] : [255, 226, 152];
+          } else if (TNT_LABEL_PIXELS.has(i)) {
+            const litVal = Math.min(1, 0.72 + intensity * 0.3);
+            rgb = [Math.round(255 * litVal), Math.round(246 * litVal), Math.round(224 * litVal)];
+          } else if (py >= 7 && py <= 20 && px >= 2 && px <= 25) {
+            // Red painted TNT band with wood grain normal bevels
+            const ndotl = (p.nx * lx + p.ny * ly + p.nz * lz) * p.ao;
+            const litVal = Math.max(0, Math.min(1, (ndotl * 0.62 + 0.44) * intScale));
+            rgb = pickDitheredRamp(TNT_RED_RAMP, litVal, px, py);
+          } else if ((px === 3 || px === 4 || px === s - 4 || px === s - 5) && (py === 3 || py === 4 || py === s - 4 || py === s - 5)) {
+            const ndotl = (p.nx * lx + p.ny * ly + p.nz * lz);
+            rgb = pickDitheredRamp(IRON_RAMP_RGB, Math.max(0, Math.min(1, (ndotl * 0.6 + 0.5) * intScale)), px, py);
+          } else {
+            const ndotl = (p.nx * lx + p.ny * ly + p.nz * lz) * p.ao;
+            const litVal = Math.max(0, Math.min(1, (ndotl * 0.64 + 0.42) * intScale));
+            rgb = pickDitheredRamp(WOOD_RAMP_RGB, litVal, px, py);
+          }
+          data[off] = rgb[0];
+          data[off + 1] = rgb[1];
+          data[off + 2] = rgb[2];
+          data[off + 3] = 255;
+        }
+      }
+      tctx.putImageData(img, 0, 0);
+      return c;
+    });
+
+    ctx.save();
+    ctx.translate(Math.round(x), Math.round(y));
+    ctx.rotate(angle);
+    ctx.drawImage(cached, -14, -14);
+    // Cute corner fuse sticking out the top center!
+    ctx.fillStyle = "#180e14";
+    ctx.fillRect(-1, -18, 3, 4);
+    ctx.fillStyle = "#d8c49a";
+    ctx.fillRect(0, -17, 1, 3);
+    if (fuseTimer > 0) {
+      const flick = ((simTime * 28) | 0) & 1;
+      ctx.fillStyle = flick ? "#fff8ce" : "#ffc62e";
+      ctx.fillRect(-1, -20, 3, 3);
+      ctx.fillStyle = "#ff5c24";
+      ctx.fillRect(-2, -19, 1, 1);
+      ctx.fillRect(2, -19, 1, 1);
+    }
+    ctx.restore();
+  }
+
+  const tntIconSprite = (() => {
+    const { c, ctx } = makeCanvas(28, 28);
+    drawLitTNT(ctx, 14, 14, 0, 0, { lx: -0.5, ly: -0.55, lz: 0.66, intensity: 1.0 }, 0);
+    return c;
+  })();
+
+  const tntShardPieces = (() => {
+    const pieces = [];
+    for (let k = 0; k < 6; k++) {
+      const isRed = k % 2 === 0;
+      const pw = 6 + (k % 3);
+      const ph = 5 + ((k + 1) % 3);
+      const { c, ctx: pctx } = makeCanvas(pw, ph);
+      pctx.fillStyle = "#1a0e14";
+      pctx.fillRect(0, 0, pw, ph);
+      pctx.fillStyle = isRed ? "#cc2c34" : "#9c5e36";
+      pctx.fillRect(1, 1, pw - 2, ph - 2);
+      pctx.fillStyle = isRed ? "#f46c58" : "#cf8a4e";
+      pctx.fillRect(1, 1, pw - 3, 1);
+      pieces.push({
+        canvas: c,
+        ox: ((k % 3) - 1) * 7,
+        oy: (Math.floor(k / 3) - 0.5) * 9,
+        r: Math.max(3, Math.min(pw, ph) * 0.45),
+      });
+    }
+    return pieces;
+  })();
+
+  // =========================================================================
+  // 5D. TRANSLUCENT CRYSTAL GLASS BLOCK (28x28) + 8 GLASS SHARDS
+  // =========================================================================
+  const glassCache = new Map();
+
+  function drawLitGlass(ctx, x, y, angle, damageStage, light) {
+    const stage = damageStage || 0;
+    const { lx, ly, intensity } = toLocalLight(light, angle);
+    const key = `${stage}|${Math.round(lx * 5)},${Math.round(ly * 5)},${Math.round(Math.min(1.35, intensity) * 8)}`;
+
+    const cached = cacheGetOrSet(glassCache, key, 192, () => {
+      const s = 28;
+      const { c, ctx: gctx } = makeCanvas(s, s);
+      const img = gctx.createImageData(s, s);
+      const data = img.data;
+      const glintShift = Math.round((lx - ly) * 4);
+      const litBoost = Math.min(1.18, 0.45 + intensity * 0.72);
+
+      for (let py = 0; py < s; py++) {
+        for (let px = 0; px < s; px++) {
+          const off = (py * s + px) << 2;
+          const border = px === 0 || py === 0 || px === s - 1 || py === s - 1;
+          const bevel = px === 1 || py === 1 || px === s - 2 || py === s - 2;
+          const c1 = stage >= 1 && (
+            (Math.abs((px - 7) - (py - 4) * 0.75) < 0.72 && py >= 4 && py <= 18) ||
+            (Math.abs((px - 15) + (py - 12) * 0.5) < 0.65 && py >= 9 && py <= 20)
+          );
+          const c2 = stage >= 2 && (
+            (Math.abs((px - 20) + (py - 6) * 0.85) < 0.75 && py >= 5 && py <= 23) ||
+            (Math.abs((py - 18) - (px - 6) * 0.35) < 0.65 && px >= 5 && px <= 22)
+          );
+
+          if (border) {
+            data[off] = Math.round(86 * litBoost);
+            data[off + 1] = Math.round(156 * litBoost);
+            data[off + 2] = Math.round(184 * litBoost);
+            data[off + 3] = 225;
+          } else if (c1 || c2) {
+            data[off] = 232;
+            data[off + 1] = 250;
+            data[off + 2] = 255;
+            data[off + 3] = 235;
+          } else if (bevel) {
+            const topSide = (px === 1 && lx <= 0.3) || (py === 1 && ly <= 0.3);
+            data[off] = topSide ? Math.min(255, Math.round(216 * litBoost)) : Math.round(118 * litBoost);
+            data[off + 1] = topSide ? Math.min(255, Math.round(248 * litBoost)) : Math.round(202 * litBoost);
+            data[off + 2] = topSide ? 255 : Math.round(230 * litBoost);
+            data[off + 3] = topSide ? 210 : 165;
+          } else {
+            const diag = px + py - glintShift;
+            const isGlint = (diag >= 12 && diag <= 15) || (diag >= 19 && diag <= 20) || (diag >= 36 && diag <= 37);
+            if (isGlint) {
+              data[off] = Math.min(255, Math.round(224 * litBoost));
+              data[off + 1] = Math.min(255, Math.round(252 * litBoost));
+              data[off + 2] = 255;
+              data[off + 3] = 172;
+            } else {
+              const checker = ((px + py) & 1) === 0;
+              data[off] = Math.round((checker ? 132 : 98) * litBoost);
+              data[off + 1] = Math.round((checker ? 218 : 186) * litBoost);
+              data[off + 2] = Math.round((checker ? 242 : 218) * litBoost);
+              data[off + 3] = 96;
+            }
+          }
+        }
+      }
+      gctx.putImageData(img, 0, 0);
+      return c;
+    });
+
+    ctx.save();
+    ctx.translate(Math.round(x), Math.round(y));
+    ctx.rotate(angle);
+    ctx.drawImage(cached, -14, -14);
+    ctx.restore();
+  }
+
+  const glassIconSprite = (() => {
+    const { c, ctx } = makeCanvas(28, 28);
+    drawLitGlass(ctx, 14, 14, 0, 0, { lx: -0.5, ly: -0.55, lz: 0.66, intensity: 1.0 });
+    return c;
+  })();
+
+  const glassShardPieces = (() => {
+    const shapes = [
+      [[0,2],[3,0],[6,3],[2,5]],
+      [[1,0],[5,1],[6,4],[2,6],[0,3]],
+      [[0,1],[4,0],[7,2],[3,4]],
+      [[1,0],[4,2],[3,6],[0,4]],
+      [[0,2],[3,0],[5,4],[1,5]],
+      [[2,0],[6,1],[5,5],[0,3]],
+      [[0,0],[4,1],[6,4],[2,5]],
+      [[1,1],[5,0],[4,5],[0,4]],
+    ];
+    return shapes.map((pts, idx) => {
+      const { c, ctx: pctx } = makeCanvas(8, 8);
+      pctx.fillStyle = "rgba(156, 232, 250, 0.85)";
+      pctx.beginPath();
+      pctx.moveTo(pts[0][0] + 0.5, pts[0][1] + 0.5);
+      for (let i = 1; i < pts.length; i++) pctx.lineTo(pts[i][0] + 0.5, pts[i][1] + 0.5);
+      pctx.closePath();
+      pctx.fill();
+      pctx.fillStyle = "rgba(240, 252, 255, 0.95)";
+      pctx.fillRect(pts[0][0] + 1, pts[0][1], 2, 1);
+      pctx.fillRect(pts[1][0], pts[1][1] + 1, 1, 2);
+      const ang = (idx / shapes.length) * Math.PI * 2;
+      return {
+        canvas: c,
+        ox: Math.cos(ang) * 7.5,
+        oy: Math.sin(ang) * 7.5,
+        r: 3.4,
+      };
+    });
+  })();
+
+  // =========================================================================
+  // 5E. 3D NORMAL-MAPPED FROSTED ICE BLOCK (28x28) + 6 ICE SHARDS
+  // =========================================================================
+  const ICE_RAMP_RGB = [
+    [54, 110, 166],
+    [88, 158, 214],
+    [136, 206, 244],
+    [194, 236, 254],
+    [238, 252, 255],
+  ];
+  const ICE_OUTLINE_RGB = [26, 56, 94];
+  const iceCache = new Map();
+
+  function drawLitIce(ctx, x, y, angle, damageStage, light) {
+    const stage = damageStage || 0;
+    const { lx, ly, lz, hx, hy, hz, intensity } = toLocalLight(light, angle);
+    const key = `${stage}|${Math.round(lx * 6)},${Math.round(ly * 6)},${Math.round(Math.min(1.35, intensity) * 10)}`;
+
+    const cached = cacheGetOrSet(iceCache, key, 192, () => {
+      const s = 28;
+      const { c, ctx: ictx } = makeCanvas(s, s);
+      const img = ictx.createImageData(s, s);
+      const data = img.data;
+      const intScale = Math.min(1.22, 0.34 + intensity * 0.84);
+
+      for (let py = 0; py < s; py++) {
+        for (let px = 0; px < s; px++) {
+          const i = py * s + px;
+          const off = i << 2;
+          const border = px === 0 || py === 0 || px === s - 1 || py === s - 1;
+          const crack1 = stage >= 1 && Math.abs((px - 10) - (py - 6) * 0.55) < 0.7 && py >= 5 && py <= 20;
+          const crack2 = stage >= 2 && Math.abs((px - 18) + (py - 12) * 0.7) < 0.7 && py >= 6 && py <= 23;
+
+          if (border) {
+            data[off] = ICE_OUTLINE_RGB[0];
+            data[off + 1] = ICE_OUTLINE_RGB[1];
+            data[off + 2] = ICE_OUTLINE_RGB[2];
+            data[off + 3] = 245;
+          } else if (crack1 || crack2) {
+            data[off] = 246;
+            data[off + 1] = 254;
+            data[off + 2] = 255;
+            data[off + 3] = 250;
+          } else {
+            let nx = ((px - 13.5) / 14) * 0.45 + Math.sin(px * 0.4 + py * 0.25) * 0.16;
+            let ny = ((py - 13.5) / 14) * 0.45 - Math.cos(px * 0.25 - py * 0.45) * 0.16;
+            if (px === 1 || px === 2) nx = -0.82;
+            else if (px === s - 2 || px === s - 3) nx = 0.82;
+            if (py === 1 || py === 2) ny = -0.82;
+            else if (py === s - 2 || py === s - 3) ny = 0.82;
+            const nxy2 = nx * nx + ny * ny;
+            const nz = nxy2 < 0.94 ? Math.sqrt(1 - nxy2) : 0.25;
+            const inv = 1 / Math.hypot(nx, ny, nz);
+            nx *= inv; ny *= inv; const nnz = nz * inv;
+
+            const ndotl = nx * lx + ny * ly + nnz * lz;
+            const ndoth = nx * hx + ny * hy + nnz * hz;
+            let rgb;
+            if (intensity > 0.30 && (ndoth > 0.945 || (px + py === 11 && px >= 3 && py >= 3 && px <= 9))) {
+              rgb = [250, 255, 255];
+            } else {
+              const litVal = Math.max(0, Math.min(1, (ndotl * 0.60 + 0.50) * intScale));
+              rgb = pickDitheredRamp(ICE_RAMP_RGB, litVal, px, py);
+            }
+            data[off] = rgb[0];
+            data[off + 1] = rgb[1];
+            data[off + 2] = rgb[2];
+            data[off + 3] = 228;
+          }
+        }
+      }
+      ictx.putImageData(img, 0, 0);
+      return c;
+    });
+
+    ctx.save();
+    ctx.translate(Math.round(x), Math.round(y));
+    ctx.rotate(angle);
+    ctx.drawImage(cached, -14, -14);
+    ctx.restore();
+  }
+
+  const iceIconSprite = (() => {
+    const { c, ctx } = makeCanvas(28, 28);
+    drawLitIce(ctx, 14, 14, 0, 0, { lx: -0.5, ly: -0.55, lz: 0.66, intensity: 1.0 });
+    return c;
+  })();
+
+  const iceShardPieces = (() => {
+    const pieces = [];
+    for (let k = 0; k < 6; k++) {
+      const pw = 7 + (k % 2);
+      const ph = 6 + ((k + 1) % 2);
+      const { c, ctx: pctx } = makeCanvas(pw, ph);
+      pctx.fillStyle = "#1d406b";
+      pctx.fillRect(1, 0, pw - 2, ph);
+      pctx.fillRect(0, 1, pw, ph - 2);
+      pctx.fillStyle = "#8fd4f6";
+      pctx.fillRect(1, 1, pw - 2, ph - 2);
+      pctx.fillStyle = "#eefcff";
+      pctx.fillRect(1, 1, pw - 3, 2);
+      const ang = (k / 6) * Math.PI * 2;
+      pieces.push({
+        canvas: c,
+        ox: Math.cos(ang) * 7,
+        oy: Math.sin(ang) * 7,
+        r: 3.8,
+      });
+    }
+    return pieces;
+  })();
+
+  // =========================================================================
+  // 5F. 3D NORMAL-MAPPED HORSESHOE MAGNET (26x26)
+  // =========================================================================
+  const MAG_BLUE_RAMP = [
+    [26, 48, 108],
+    [40, 82, 168],
+    [62, 126, 224],
+    [114, 174, 248],
+    [186, 222, 255],
+  ];
+  const magnetCache = new Map();
+
+  function drawLitMagnet(ctx, x, y, angle, boosted, light) {
+    const { lx, ly, lz, intensity } = toLocalLight(light, angle);
+    const bFlag = boosted ? 1 : 0;
+    const key = `${bFlag}|${Math.round(lx * 6)},${Math.round(ly * 6)},${Math.round(Math.min(1.35, intensity) * 10)}`;
+
+    const cached = cacheGetOrSet(magnetCache, key, 192, () => {
+      const s = 26;
+      const { c, ctx: mctx } = makeCanvas(s, s);
+      const img = mctx.createImageData(s, s);
+      const data = img.data;
+      const inside = new Uint8Array(s * s);
+      const cx = 12.5;
+      const cy = 13.5;
+
+      // Horseshoe U shape: top arch + two vertical legs pointing down!
+      for (let py = 1; py < s - 1; py++) {
+        for (let px = 1; px < s - 1; px++) {
+          let inU = false;
+          if (py <= 13) {
+            const dx = px - cx;
+            const dy = py - cy;
+            const d2 = dx * dx + dy * dy;
+            if (d2 <= 11.2 * 11.2 && d2 >= 4.4 * 4.4) inU = true;
+          } else if (py <= 23) {
+            if ((px >= 2 && px <= 8) || (px >= 17 && px <= 23)) inU = true;
+          }
+          if (inU) inside[py * s + px] = 1;
+        }
+      }
+
+      const intScale = Math.min(1.22, 0.30 + intensity * 0.85);
+      for (let py = 0; py < s; py++) {
+        for (let px = 0; px < s; px++) {
+          const i = py * s + px;
+          const off = i << 2;
+          if (!inside[i]) {
+            if (
+              (px > 0 && inside[i - 1]) ||
+              (px < s - 1 && inside[i + 1]) ||
+              (py > 0 && inside[i - s]) ||
+              (py < s - 1 && inside[i + s])
+            ) {
+              data[off] = bFlag ? 74 : 20;
+              data[off + 1] = bFlag ? 228 : 16;
+              data[off + 2] = bFlag ? 255 : 28;
+              data[off + 3] = 255;
+            }
+            continue;
+          }
+          const nx = ((px - cx) / 11) * 0.72;
+          const ny = ((py - cy) / 11) * 0.72;
+          const nz = Math.sqrt(Math.max(0.12, 1 - nx * nx - ny * ny));
+          const ndotl = nx * lx + ny * ly + nz * lz;
+          const litVal = Math.max(0, Math.min(1, (ndotl * 0.62 + 0.48) * intScale));
+          let rgb;
+          if (py >= 19) {
+            // Shiny brushed steel tips at bottom of horseshoe legs
+            rgb = pickDitheredRamp(IRON_RAMP_RGB, Math.min(1, litVal + (bFlag ? 0.25 : 0.14)), px, py);
+          } else if (px < 13) {
+            rgb = pickDitheredRamp(TNT_RED_RAMP, litVal, px, py);
+          } else {
+            rgb = pickDitheredRamp(MAG_BLUE_RAMP, litVal, px, py);
+          }
+          data[off] = rgb[0];
+          data[off + 1] = rgb[1];
+          data[off + 2] = rgb[2];
+          data[off + 3] = 255;
+        }
+      }
+      mctx.putImageData(img, 0, 0);
+      return c;
+    });
+
+    ctx.save();
+    ctx.translate(Math.round(x), Math.round(y));
+    ctx.rotate(angle);
+    ctx.drawImage(cached, -13, -13);
+    ctx.restore();
+  }
+
+  const magnetIconSprite = (() => {
+    const { c, ctx } = makeCanvas(26, 26);
+    drawLitMagnet(ctx, 13, 13, 0, false, { lx: -0.5, ly: -0.55, lz: 0.66, intensity: 1.0 });
+    return c;
+  })();
+
+  // =========================================================================
+  // 5G. 3D NORMAL-MAPPED HELIUM BALLOON (24x28 + SWAYING PIXEL STRING!)
+  // =========================================================================
+  const balloonCache = new Map();
+
+  function drawLitBalloon(ctx, x, y, angle, colorName, light, simTime, vx = 0) {
+    const pal = BALL_PALETTES[colorName] || BALL_PALETTES.red;
+    const { lx, ly, lz, hx, hy, hz, intensity } = toLocalLight(light, angle);
+    const key = `${colorName}|${Math.round(lx * 6)},${Math.round(ly * 6)},${Math.round(Math.min(1.35, intensity) * 10)}`;
+
+    const cached = cacheGetOrSet(balloonCache, key, 256, () => {
+      const w = 24, h = 28;
+      const { c, ctx: bctx } = makeCanvas(w, h);
+      const inside = new Uint8Array(w * h);
+      const cx = 11.5, cy = 11.5;
+
+      for (let py = 1; py < h - 3; py++) {
+        for (let px = 1; px < w - 1; px++) {
+          const dy = (py - cy) / 10.6;
+          // Pear-shaped balloon taper toward bottom knot
+          const taper = dy > 0 ? 1 - dy * 0.24 : 1 + dy * 0.05;
+          const dx = (px - cx) / (9.2 * taper);
+          if (dx * dx + dy * dy <= 1.0) inside[py * w + px] = 1;
+        }
+      }
+      // Cute tied rubber knot at bottom
+      inside[23 * w + 11] = 1;
+      inside[23 * w + 12] = 1;
+      inside[24 * w + 10] = 1;
+      inside[24 * w + 11] = 1;
+      inside[24 * w + 12] = 1;
+      inside[24 * w + 13] = 1;
+
+      for (let py = 0; py < h; py++) {
+        for (let px = 0; px < w; px++) {
+          const i = py * w + px;
+          if (inside[i]) {
+            const nx = (px - cx) / 9.2;
+            const ny = (py - cy) / 10.6;
+            const nz = Math.sqrt(Math.max(0.05, 1 - Math.min(0.95, nx * nx + ny * ny)));
+            const ndotl = (nx * lx + ny * ly + nz * lz) * Math.min(1.25, intensity);
+            const ndoth = nx * hx + ny * hy + nz * hz;
+            const checker = ((px + py) & 1) === 0;
+            let col;
+            if (py >= 23) col = pal.shade2;
+            else if (intensity > 0.28 && ndoth > 0.935) col = pal.spec;
+            else if (ndotl > 0.40) col = pal.base;
+            else if (ndotl > 0.18) col = checker ? pal.base : pal.shade1;
+            else if (ndotl > -0.05) col = pal.shade1;
+            else if (ndotl > -0.25) col = checker ? pal.shade1 : pal.shade2;
+            else col = pal.shade2;
+            bctx.fillStyle = col;
+            bctx.fillRect(px, py, 1, 1);
+          } else if (
+            (px > 0 && inside[i - 1]) ||
+            (px < w - 1 && inside[i + 1]) ||
+            (py > 0 && inside[i - w]) ||
+            (py < h - 1 && inside[i + w])
+          ) {
+            bctx.fillStyle = pal.outline;
+            bctx.fillRect(px, py, 1, 1);
+          }
+        }
+      }
+      return c;
+    });
+
+    ctx.save();
+    // Dangling swaying pixel string underneath the balloon
+    const sway = Math.sin(simTime * 5.2 + x * 0.08) * 2.5 - Math.max(-6, Math.min(6, vx * 0.035));
+    const knotX = Math.round(x - Math.sin(angle) * 12);
+    const knotY = Math.round(y + Math.cos(angle) * 12);
+    ctx.fillStyle = "rgba(235, 224, 212, 0.72)";
+    for (let s = 1; s <= 13; s++) {
+      const t = s / 13;
+      const sx = Math.round(knotX + sway * t * t + Math.sin(simTime * 6 + s * 0.45) * 0.8 * t);
+      ctx.fillRect(sx, knotY + s, 1, 1);
+    }
+
+    ctx.translate(Math.round(x), Math.round(y));
+    ctx.rotate(angle);
+    ctx.drawImage(cached, -12, -13);
+    ctx.restore();
+  }
+
+  const balloonIconSprite = (() => {
+    const { c, ctx } = makeCanvas(24, 28);
+    drawLitBalloon(ctx, 12, 12, 0, "red", { lx: -0.5, ly: -0.55, lz: 0.66, intensity: 1.0 }, 0, 0);
+    return c;
+  })();
+
+  // =========================================================================
+  // 5H. 3D NORMAL-MAPPED IVORY DOMINO TILE (10x32)
+  // =========================================================================
+  const IVORY_RAMP_RGB = [
+    [118, 108, 102],
+    [164, 152, 140],
+    [208, 198, 182],
+    [238, 230, 214],
+    [255, 250, 240],
+  ];
+  const DOMINO_OUTLINE_RGB = [24, 18, 28];
+  const dominoCache = new Map();
+
+  function drawLitDomino(ctx, x, y, angle, pipSeed, light) {
+    const pIdx = (pipSeed || 0) % 4;
+    const { lx, ly, lz, intensity } = toLocalLight(light, angle);
+    const key = `${pIdx}|${Math.round(lx * 6)},${Math.round(ly * 6)},${Math.round(Math.min(1.35, intensity) * 10)}`;
+
+    const cached = cacheGetOrSet(dominoCache, key, 192, () => {
+      const w = 10, h = 32;
+      const { c, ctx: dctx } = makeCanvas(w, h);
+      const img = dctx.createImageData(w, h);
+      const data = img.data;
+      const intScale = Math.min(1.22, 0.30 + intensity * 0.86);
+
+      // Classic domino pip coordinates (2x2 dots)
+      const pipSets = [
+        [[4, 7], [4, 21], [4, 25]],
+        [[3, 5], [6, 11], [3, 20], [6, 26]],
+        [[4, 8], [3, 20], [6, 20], [3, 26], [6, 26]],
+        [[3, 5], [6, 5], [3, 11], [6, 11], [4, 23]],
+      ];
+      const pips = pipSets[pIdx];
+
+      for (let py = 0; py < h; py++) {
+        for (let px = 0; px < w; px++) {
+          const off = (py * w + px) << 2;
+          const border = px === 0 || py === 0 || px === w - 1 || py === h - 1;
+          let rgb;
+          if (border) {
+            rgb = DOMINO_OUTLINE_RGB;
+          } else if (py === 15 || py === 16) {
+            // Gold/brass center divider bar
+            rgb = py === 15 ? [216, 174, 86] : [132, 92, 42];
+          } else {
+            let isPip = false;
+            for (let k = 0; k < pips.length; k++) {
+              if (px >= pips[k][0] && px <= pips[k][0] + 1 && py >= pips[k][1] && py <= pips[k][1] + 1) {
+                isPip = true;
+                break;
+              }
+            }
+            if (isPip) {
+              rgb = [34, 26, 42];
+            } else {
+              let nx = ((px - 4.5) / 5) * 0.55;
+              let ny = ((py - 15.5) / 16) * 0.45;
+              if (px === 1) nx = -0.82; else if (px === w - 2) nx = 0.82;
+              if (py === 1) ny = -0.82; else if (py === h - 2) ny = 0.82;
+              const nz = Math.sqrt(Math.max(0.15, 1 - Math.min(0.85, nx * nx + ny * ny)));
+              const ndotl = nx * lx + ny * ly + nz * lz;
+              const litVal = Math.max(0, Math.min(1, (ndotl * 0.62 + 0.48) * intScale));
+              rgb = pickDitheredRamp(IVORY_RAMP_RGB, litVal, px, py);
+            }
+          }
+          data[off] = rgb[0];
+          data[off + 1] = rgb[1];
+          data[off + 2] = rgb[2];
+          data[off + 3] = 255;
+        }
+      }
+      dctx.putImageData(img, 0, 0);
+      return c;
+    });
+
+    ctx.save();
+    ctx.translate(Math.round(x), Math.round(y));
+    ctx.rotate(angle);
+    ctx.drawImage(cached, -5, -16);
+    ctx.restore();
+  }
+
+  const dominoIconSprite = (() => {
+    const { c, ctx } = makeCanvas(10, 32);
+    drawLitDomino(ctx, 5, 16, 0, 1, { lx: -0.5, ly: -0.55, lz: 0.66, intensity: 1.0 });
+    return c;
+  })();
+
+  // =========================================================================
   // 6. OVERHEAD HANGING WORKSHOP LAMP (34x18, ON & OFF)
   // =========================================================================
   const LAMP_PAL_ON = {
@@ -1429,6 +2060,51 @@ window.Sprites = (() => {
         }
       } else if (icon === "earth") {
         ctx.drawImage(rockIconSprite, 0, 0, 30, 30, 0, 0, 24, 24);
+      } else if (icon === "tnt") {
+        ctx.drawImage(tntIconSprite, 0, 0, 28, 28, 2, 2, 20, 20);
+      } else if (icon === "glass") {
+        ctx.drawImage(glassIconSprite, 0, 0, 28, 28, 2, 2, 20, 20);
+      } else if (icon === "ice") {
+        ctx.drawImage(iceIconSprite, 0, 0, 28, 28, 2, 2, 20, 20);
+      } else if (icon === "magnet") {
+        ctx.drawImage(magnetIconSprite, 0, 0, 26, 26, 1, 1, 22, 22);
+      } else if (icon === "balloon") {
+        ctx.drawImage(balloonIconSprite, 0, 0, 24, 28, 2, 0, 20, 24);
+      } else if (icon === "domino") {
+        ctx.save();
+        ctx.translate(12, 12);
+        ctx.rotate(-0.28);
+        ctx.drawImage(dominoIconSprite, 0, 0, 10, 32, -4, -11, 8, 22);
+        ctx.restore();
+      } else if (icon === "blackhole") {
+        // Swirling cosmic purple/magenta/white pixel-art Black Hole singularity!
+        const bh = [
+          "........333.............",
+          "......322223............",
+          ".....221112233..........",
+          "....21100001223...4.....",
+          "...210000000122.........",
+          "...2000000000122........",
+          "..31000000000012........",
+          "..310000000000013.......",
+          "..210000000000013.......",
+          ".4210000000000013.......",
+          "..210000000000012.......",
+          "..310000000000012.......",
+          "...21000000000122.......",
+          "...2210000000122........",
+          "....32110000112.........",
+          ".....322111122..........",
+          ".......322223.....3.....",
+          ".........333............",
+        ];
+        const pal = { "0": "#09040e", "1": "#6a20b8", "2": "#c64cf4", "3": "#f2a4ff", "4": "#ffffff" };
+        for (let y = 0; y < bh.length; y++) {
+          for (let x = 0; x < bh[y].length; x++) {
+            const c = pal[bh[y][x]];
+            if (c) { ctx.fillStyle = c; ctx.fillRect(x + 2, y + 3, 1, 1); }
+          }
+        }
       } else if (icon === "crate") {
         ctx.drawImage(crateSprite, 0, 0, 28, 28, 2, 2, 20, 20);
       } else if (icon === "iron") {
@@ -1466,6 +2142,15 @@ window.Sprites = (() => {
     drawLitSpring,
     drawLitRock,
     rockShardPieces,
+    drawLitTNT,
+    tntShardPieces,
+    drawLitGlass,
+    glassShardPieces,
+    drawLitIce,
+    iceShardPieces,
+    drawLitMagnet,
+    drawLitBalloon,
+    drawLitDomino,
     drawDitheredBall,
     lampOnSprite,
     lampOffSprite,
