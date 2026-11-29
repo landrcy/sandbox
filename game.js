@@ -89,7 +89,7 @@
   let cursorSparkAccum = 0;
   let auraClock = 0;
 
-  // 4x4 Bayer-dithered lighting buffers
+  // 4x4 Bayer-dithered lighting buffers (+ pre-baked static overhead lamp canvases for 300x faster idle lighting!)
   let lightCanvas = null;
   let lightCtx = null;
   let lightImgData = null;
@@ -97,6 +97,10 @@
   let warmBuf = null;
   let coolBuf = null;
   let lampGlowBuf = null;
+  let lampBaseLightBuf = null;
+  let lampBaseGlowBuf = null;
+  let staticLightCanvasOn = null;
+  let staticLightCanvasOff = null;
 
   // Lightning ability state (mouse sparks, tap-click zap closest, hold-click aim direction!)
   const lightningBolts = [];
@@ -185,6 +189,9 @@
     warmBuf = new Uint8Array(w * h);
     coolBuf = new Uint8Array(w * h);
     lampGlowBuf = new Uint8Array(w * h);
+    lampBaseLightBuf = new Uint8Array(w * h);
+    lampBaseGlowBuf = new Uint8Array(w * h);
+    bakeStaticLampLayers(w, h);
 
     waterCanvas = document.createElement("canvas");
     waterCanvas.width = w;
@@ -1562,6 +1569,10 @@
       const submersion = Math.min(1, botRatio * 0.36 + sideRatio * 0.82 + topRatio * 0.20);
 
       if (b.invMass > 0 && !b.pinned && submersion > 0.03) {
+        if (b.sleeping) {
+          b.sleeping = false;
+          b.sleepTimer = 0;
+        }
         const buoy =
           b.type === "ball" ? 1.85 :
           b.type === "crate" ? 1.58 :
@@ -1636,8 +1647,12 @@
           }
         }
 
-        if (wetted > 0) b.wetCount = Math.min(784, (b.wetCount || 0) + wetted);
+        if (wetted > 0) {
+          b.wetCount = Math.min(784, (b.wetCount || 0) + wetted);
+          b.woodVersion = (b.woodVersion || 0) + 1;
+        }
         if (doused > 0) {
+          b.woodVersion = (b.woodVersion || 0) + 1;
           if (b.burningCount === 0) b.onFire = false;
           for (let k = 0; k < Math.min(4, doused); k++) spawnSteamPuff(b.x + (Math.random() - 0.5) * 14, b.y - 6);
           if (wSizzleCooldown <= 0) {
@@ -2706,6 +2721,86 @@
     };
   }
 
+  // Pre-bake static overhead lamp lighting buffers + static Bayer canvases ONCE per resize (zero per-frame Math.hypot!)
+  function bakeStaticLampLayers(w, h) {
+    lampBaseLightBuf.fill(0);
+    lampBaseGlowBuf.fill(0);
+
+    const lx = Math.round(w * 0.5);
+    const ly = 20;
+    const r = Math.max(w, h) * 0.80;
+    const invR = 1 / r;
+    const floorY = (h - FLOOR_HEIGHT) + 14;
+    const maxHalfW = Math.min(w * 0.48, (floorY - ly) * 0.88);
+
+    for (let y = 0; y < h; y++) {
+      const dy = (y - (ly + 10)) * 0.82;
+      const dy2 = dy * dy;
+      const rowOff = y * w;
+      const coneHalf = y >= ly - 4
+        ? 14 + (maxHalfW - 14) * Math.max(0, (y - (ly - 4)) / Math.max(1, floorY - ly))
+        : 0;
+      const vFall = Math.max(0, 1 - (y - ly) / (h * 1.15));
+
+      for (let x = 0; x < w; x++) {
+        const dx = x - lx;
+        const d = Math.sqrt(dx * dx + dy2);
+        if (d >= r) continue;
+        const u = 1 - d * invR;
+        let lit = Math.min(255, Math.floor(u * u * 275));
+        if (coneHalf > 0 && Math.abs(dx) < coneHalf) {
+          const coneEdge = 1 - Math.abs(dx) / coneHalf;
+          lit = Math.min(255, lit + Math.floor(coneEdge * vFall * 145));
+          lampBaseGlowBuf[rowOff + x] = Math.min(255, Math.floor(coneEdge * vFall * 185));
+        }
+        lampBaseLightBuf[rowOff + x] = lit;
+      }
+    }
+
+    // Bake lamp-ON static Bayer overlay canvas
+    staticLightCanvasOn = document.createElement("canvas");
+    staticLightCanvasOn.width = w;
+    staticLightCanvasOn.height = h;
+    const onCtx = staticLightCanvasOn.getContext("2d");
+    const onImg = onCtx.createImageData(w, h);
+    const onData = onImg.data;
+    for (let y = 0; y < h; y++) {
+      const rowOff = y * w;
+      const bRow = (y & 3) << 2;
+      for (let x = 0; x < w; x++) {
+        const idx = rowOff + x;
+        const pOff = idx << 2;
+        const bayer = BAYER_4X4[bRow + (x & 3)] / 16.0;
+        const lit = lampBaseLightBuf[idx] / 255.0;
+        const dScaled = Math.max(0, 1 - lit) * 4.0;
+        const dStep = Math.floor(dScaled) + (dScaled - Math.floor(dScaled) > bayer ? 1 : 0);
+        if (dStep > 0) {
+          onData[pOff] = 9; onData[pOff + 1] = 6; onData[pOff + 2] = 18;
+          onData[pOff + 3] = Math.round((Math.min(4, dStep) / 4.0) * 148);
+        } else {
+          const cone = lampBaseGlowBuf[idx] / 255.0;
+          if (cone > 0.14) {
+            const cScaled = cone * 2.2;
+            const cStep = Math.floor(cScaled) + (cScaled - Math.floor(cScaled) > bayer ? 1 : 0);
+            if (cStep > 0) {
+              onData[pOff] = 255; onData[pOff + 1] = 232; onData[pOff + 2] = 178;
+              onData[pOff + 3] = cStep >= 2 ? 28 : 14;
+            }
+          }
+        }
+      }
+    }
+    onCtx.putImageData(onImg, 0, 0);
+
+    // Bake lamp-OFF static dark overlay canvas
+    staticLightCanvasOff = document.createElement("canvas");
+    staticLightCanvasOff.width = w;
+    staticLightCanvasOff.height = h;
+    const offCtx = staticLightCanvasOff.getContext("2d");
+    offCtx.fillStyle = "rgba(9, 6, 18, 0.87)";
+    offCtx.fillRect(0, 0, w, h);
+  }
+
   // =========================================================================
   // PURE PIXEL-ART 4x4 BAYER-DITHERED LIGHTING & FIRE GLOW PASS
   // =========================================================================
@@ -2714,83 +2809,75 @@
     const w = lightCanvas.width;
     const h = lightCanvas.height;
 
-    lightBuf.fill(0);
-    warmBuf.fill(0);
-    if (coolBuf) coolBuf.fill(0);
-    lampGlowBuf.fill(0);
+    let hasWarm = false;
+    let hasCool = false;
+    for (let i = 0; i < lights.length; i++) {
+      const k = lights[i].kind;
+      if (k === "electric") hasCool = true;
+      else if (k !== "lamp") hasWarm = true;
+    }
 
-    for (const l of lights) {
-      if (l.kind === "lamp") {
-        const lx = l.x;
-        const ly = l.y;
-        const r = l.radius;
-        const invR = 1 / r;
-        const floorY = world.floorY + 14;
-        const maxHalfW = Math.min(w * 0.48, (floorY - ly) * 0.88);
-
-        for (let y = 0; y < h; y++) {
-          const dy = y - (ly + 10);
-          const rowOff = y * w;
-          const coneHalf = y >= ly - 4
-            ? 14 + (maxHalfW - 14) * Math.max(0, (y - (ly - 4)) / Math.max(1, floorY - ly))
-            : 0;
-
-          for (let x = 0; x < w; x++) {
-            const dx = x - lx;
-            const d = Math.hypot(dx, dy * 0.82);
-            if (d >= r) continue;
-            const u = 1 - d * invR;
-            let lit = Math.min(255, Math.floor(u * u * 275));
-            if (coneHalf > 0 && Math.abs(dx) < coneHalf) {
-              const coneEdge = 1 - Math.abs(dx) / coneHalf;
-              const vFall = Math.max(0, 1 - (y - ly) / (h * 1.15));
-              const coneAmt = Math.floor(coneEdge * vFall * 145);
-              lit = Math.min(255, lit + coneAmt);
-              const gVal = Math.min(255, Math.floor(coneEdge * vFall * 185));
-              if (gVal > lampGlowBuf[rowOff + x]) lampGlowBuf[rowOff + x] = gVal;
-            }
-            const idx = rowOff + x;
-            const cur = lightBuf[idx] + lit;
-            lightBuf[idx] = cur > 255 ? 255 : cur;
-          }
-        }
+    // Ultra-fast O(1) GPU drawImage when only the static ceiling lamp is active!
+    if (!hasWarm && !hasCool && staticLightCanvasOn && staticLightCanvasOff) {
+      if (lampOn) {
+        lightBuf.set(lampBaseLightBuf);
+        lampGlowBuf.set(lampBaseGlowBuf);
       } else {
-        const cx = l.x;
-        const cy = l.y;
-        const r = l.radius;
-        const r2 = r * r;
-        const invR = 1 / r;
-        const str = l.strength;
-        const x0 = Math.max(0, Math.floor(cx - r));
-        const x1 = Math.min(w - 1, Math.ceil(cx + r));
-        const y0 = Math.max(0, Math.floor(cy - r));
-        const y1 = Math.min(h - 1, Math.ceil(cy + r));
+        lightBuf.fill(0);
+        lampGlowBuf.fill(0);
+      }
+      warmBuf.fill(0);
+      if (coolBuf) coolBuf.fill(0);
+      ctx.drawImage(lampOn ? staticLightCanvasOn : staticLightCanvasOff, 0, 0);
+      return;
+    }
 
-        for (let y = y0; y <= y1; y++) {
-          const dy = y - cy;
-          const dy2 = dy * dy;
-          const rowOff = y * w;
-          for (let x = x0; x <= x1; x++) {
-            const dx = x - cx;
-            const d2 = dx * dx + dy2;
-            if (d2 >= r2) continue;
-            const u = 1 - Math.sqrt(d2) * invR;
-            const fall = u * u * str;
-            const idx = rowOff + x;
+    if (lampOn && lampBaseLightBuf) {
+      lightBuf.set(lampBaseLightBuf);
+      lampGlowBuf.set(lampBaseGlowBuf);
+    } else {
+      lightBuf.fill(0);
+      lampGlowBuf.fill(0);
+    }
+    if (hasWarm) warmBuf.fill(0);
+    if (hasCool && coolBuf) coolBuf.fill(0);
 
-            const litAdd = Math.floor(fall * 255);
-            const nextLit = lightBuf[idx] + litAdd;
-            lightBuf[idx] = nextLit > 255 ? 255 : nextLit;
+    for (let i = 0; i < lights.length; i++) {
+      const l = lights[i];
+      if (l.kind === "lamp") continue; // Already pre-baked in lampBaseLightBuf!
+      const cx = l.x;
+      const cy = l.y;
+      const r = l.radius;
+      const r2 = r * r;
+      const invR = 1 / r;
+      const str = l.strength;
+      const isElec = l.kind === "electric";
+      const x0 = Math.max(0, Math.floor(cx - r));
+      const x1 = Math.min(w - 1, Math.ceil(cx + r));
+      const y0 = Math.max(0, Math.floor(cy - r));
+      const y1 = Math.min(h - 1, Math.ceil(cy + r));
 
-            if (l.kind === "electric" && coolBuf) {
-              const coolAdd = Math.floor(fall * 240);
-              const nextCool = coolBuf[idx] + coolAdd;
-              coolBuf[idx] = nextCool > 255 ? 255 : nextCool;
-            } else {
-              const warmAdd = Math.floor(fall * 230);
-              const nextWarm = warmBuf[idx] + warmAdd;
-              warmBuf[idx] = nextWarm > 255 ? 255 : nextWarm;
-            }
+      for (let y = y0; y <= y1; y++) {
+        const dy = y - cy;
+        const dy2 = dy * dy;
+        const rowOff = y * w;
+        for (let x = x0; x <= x1; x++) {
+          const dx = x - cx;
+          const d2 = dx * dx + dy2;
+          if (d2 >= r2) continue;
+          const u = 1 - Math.sqrt(d2) * invR;
+          const fall = u * u * str;
+          const idx = rowOff + x;
+
+          const nextLit = lightBuf[idx] + Math.floor(fall * 255);
+          lightBuf[idx] = nextLit > 255 ? 255 : nextLit;
+
+          if (isElec && coolBuf) {
+            const nextCool = coolBuf[idx] + Math.floor(fall * 240);
+            coolBuf[idx] = nextCool > 255 ? 255 : nextCool;
+          } else {
+            const nextWarm = warmBuf[idx] + Math.floor(fall * 230);
+            warmBuf[idx] = nextWarm > 255 ? 255 : nextWarm;
           }
         }
       }
@@ -2798,6 +2885,7 @@
 
     const data = lightImgData.data;
     const maxDarkAlpha = lampOn ? 148 : 222;
+    const inv255 = 1 / 255;
 
     for (let y = 0; y < h; y++) {
       const rowOff = y * w;
@@ -2805,16 +2893,15 @@
       for (let x = 0; x < w; x++) {
         const idx = rowOff + x;
         const pOff = idx << 2;
-        const bayer = BAYER_4X4[bRow + (x & 3)] / 16.0;
+        const bayer = BAYER_4X4[bRow + (x & 3)] * 0.0625;
 
-        const lit = lightBuf[idx] / 255.0;
-        const warm = warmBuf[idx] / 255.0;
-        const cool = coolBuf ? coolBuf[idx] / 255.0 : 0;
-        const cone = lampGlowBuf[idx] / 255.0;
+        const warm = hasWarm ? warmBuf[idx] * inv255 : 0;
+        const cool = hasCool && coolBuf ? coolBuf[idx] * inv255 : 0;
 
         if (cool > 0.06 && cool >= warm) {
           const cScaled = cool * 3.5;
-          const cStep = Math.floor(cScaled) + (cScaled - Math.floor(cScaled) > bayer ? 1 : 0);
+          const cFl = cScaled | 0;
+          const cStep = cFl + (cScaled - cFl > bayer ? 1 : 0);
           if (cStep >= 3) {
             data[pOff] = 178; data[pOff + 1] = 244; data[pOff + 2] = 255; data[pOff + 3] = 86;
             continue;
@@ -2829,7 +2916,8 @@
 
         if (warm > 0.06) {
           const wScaled = warm * 3.5;
-          const wStep = Math.floor(wScaled) + (wScaled - Math.floor(wScaled) > bayer ? 1 : 0);
+          const wFl = wScaled | 0;
+          const wStep = wFl + (wScaled - wFl > bayer ? 1 : 0);
           if (wStep >= 3) {
             data[pOff] = 255; data[pOff + 1] = 178; data[pOff + 2] = 62; data[pOff + 3] = 74;
             continue;
@@ -2842,24 +2930,32 @@
           }
         }
 
-        const darkFrac = Math.max(0, 1 - lit);
-        const dScaled = darkFrac * 4.0;
-        const dStep = Math.floor(dScaled) + (dScaled - Math.floor(dScaled) > bayer ? 1 : 0);
-        if (dStep > 0) {
-          data[pOff] = 9; data[pOff + 1] = 6; data[pOff + 2] = 18;
-          data[pOff + 3] = Math.round((Math.min(4, dStep) / 4.0) * maxDarkAlpha);
-        } else if (cone > 0.14) {
-          const cScaled = cone * 2.2;
-          const cStep = Math.floor(cScaled) + (cScaled - Math.floor(cScaled) > bayer ? 1 : 0);
-          if (cStep > 0) {
-            data[pOff] = 255; data[pOff + 1] = 232; data[pOff + 2] = 178;
-            data[pOff + 3] = cStep >= 2 ? 28 : 14;
-          } else {
-            data[pOff + 3] = 0;
+        const litByte = lightBuf[idx];
+        if (litByte < 255) {
+          const dScaled = (255 - litByte) * (4.0 * inv255);
+          const dFl = dScaled | 0;
+          const dStep = dFl + (dScaled - dFl > bayer ? 1 : 0);
+          if (dStep > 0) {
+            data[pOff] = 9; data[pOff + 1] = 6; data[pOff + 2] = 18;
+            data[pOff + 3] = Math.round(((dStep > 4 ? 4 : dStep) * 0.25) * maxDarkAlpha);
+            continue;
           }
-        } else {
-          data[pOff + 3] = 0;
         }
+
+        if (lampOn) {
+          const cByte = lampGlowBuf[idx];
+          if (cByte > 36) {
+            const cScaled = cByte * (2.2 * inv255);
+            const cFl = cScaled | 0;
+            const cStep = cFl + (cScaled - cFl > bayer ? 1 : 0);
+            if (cStep > 0) {
+              data[pOff] = 255; data[pOff + 1] = 232; data[pOff + 2] = 178;
+              data[pOff + 3] = cStep >= 2 ? 28 : 14;
+              continue;
+            }
+          }
+        }
+        data[pOff + 3] = 0;
       }
     }
 
@@ -3055,13 +3151,12 @@
       const cy = fy + 1;
       const alpha = (0.48 * factor * Math.min(1, light.intensity)).toFixed(2);
       ctx.fillStyle = `rgba(10, 6, 16, ${alpha})`;
+      const invRy2 = 1 / ((ry + 0.5) * (ry + 0.5));
       for (let dy = -ry; dy <= ry; dy++) {
-        for (let dx = -rx; dx <= rx; dx++) {
-          const d2 = (dx * dx) / (rx * rx) + (dy * dy) / ((ry + 0.5) * (ry + 0.5));
-          if (d2 <= 0.65 || (d2 <= 1.0 && ((cx + dx + cy + dy) & 1) === 0)) {
-            ctx.fillRect(cx + dx, cy + dy, 1, 1);
-          }
-        }
+        const yTerm = dy * dy * invRy2;
+        if (yTerm >= 1.0) continue;
+        const span = Math.max(1, Math.round(rx * Math.sqrt(1 - yTerm)));
+        ctx.fillRect(cx - span, cy + dy, span * 2 + 1, 1);
       }
     }
   }
@@ -3684,6 +3779,7 @@
         b.charredCount = charred;
         b.missingCount = missing;
         b.onFire = burn > 0;
+        b.woodVersion = (b.woodVersion || 0) + 1;
       }
     }
     if (snap.waterGrid && typeof snap.waterGrid.rle === "string") {

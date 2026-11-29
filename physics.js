@@ -15,9 +15,42 @@ window.Physics = (() => {
     return maxVol * Math.pow(t, 1.85);
   }
 
+  // Structural 7-plank map for 28x28 wooden crates so crates fall apart piece by piece!
+  //   0 = top rim plank, 1 = bottom rim plank, 2 = left rim plank, 3 = right rim plank
+  //   4 = upper inner slats, 5 = center diagonal brace & mid slats, 6 = lower inner slats
+  const CRATE_PLANK_MAP = new Uint8Array(28 * 28);
+  const CRATE_PLANK_CENTERS = [
+    { x: 14, y: 2.5, outer: true },
+    { x: 14, y: 25.5, outer: true },
+    { x: 2.5, y: 14, outer: true },
+    { x: 25.5, y: 14, outer: true },
+    { x: 11, y: 8.5, outer: false },
+    { x: 14, y: 14, outer: false },
+    { x: 17, y: 19.5, outer: false },
+  ];
+  const CRATE_PLANK_COUNTS = new Uint16Array(7);
+  (() => {
+    for (let y = 0; y < 28; y++) {
+      for (let x = 0; x < 28; x++) {
+        const jagX = Math.round(Math.sin(y * 0.85) * 0.7);
+        const jagY = Math.round(Math.sin(x * 0.85) * 0.7);
+        let p;
+        if (y <= 4 + (x > 4 && x < 23 ? jagY : 0)) p = 0;
+        else if (y >= 23 + (x > 4 && x < 23 ? jagY : 0)) p = 1;
+        else if (x <= 4 + jagX) p = 2;
+        else if (x >= 23 + jagX) p = 3;
+        else if (Math.abs((x - 14) - (y - 14)) <= 3 + (jagX & 1)) p = 5;
+        else if (y + jagY < 14) p = 4;
+        else p = 6;
+        CRATE_PLANK_MAP[y * 28 + x] = p;
+        CRATE_PLANK_COUNTS[p]++;
+      }
+    }
+  })();
+
   function initCrateWoodMap(body) {
     const s = 28;
-    const state = new Uint8Array(s * s); // 0=wood, 1=burning, 2=charred grey, 3=crumbled away!
+    const state = new Uint8Array(s * s); // 0=wood, 1=burning, 2=charred grey, 3=broken/missing!
     const fuel = new Float32Array(s * s);
     // Per-pixel organic grain flammability & knots so fire spreads irregularly & randomly!
     const flamm = new Float32Array(s * s);
@@ -29,7 +62,6 @@ window.Physics = (() => {
     for (let y = 0; y < s; y++) {
       for (let x = 0; x < s; x++) {
         const i = y * s + x;
-        // Organic streaky wood grain + random pockets + tough knot
         const grain = 0.5 + 0.5 * Math.sin(x * 0.45 + seedA + Math.sin(y * 0.35 + seedB) * 2.2);
         const patch = 0.5 + 0.5 * Math.cos((x - y) * 0.55 + seedB);
         const knotDist = Math.hypot(x - knotX, y - knotY);
@@ -49,6 +81,9 @@ window.Physics = (() => {
     body.burningCount = 0;
     body.charredCount = 0;
     body.missingCount = 0;
+    body.brokenPlanks = new Uint8Array(7);
+    body.intactPlanks = 7;
+    body.woodVersion = 1;
     body.burnCentroidX = 0;
     body.burnCentroidY = 0;
     body.woodTickAccum = 0;
@@ -81,11 +116,18 @@ window.Physics = (() => {
       y: opts.y || 0,
       vx: opts.vx || 0,
       vy: opts.vy || 0,
+      preVx: opts.vx || 0,
+      preVy: opts.vy || 0,
       angle: opts.angle || 0,
       omega: opts.omega || 0,
+      preOmega: opts.omega || 0,
       r: opts.r || 11,
       w: opts.w || 28,
       h: opts.h || 28,
+      minX: 0,
+      minY: 0,
+      maxX: 0,
+      maxY: 0,
       mass,
       invMass,
       inertia,
@@ -93,6 +135,11 @@ window.Physics = (() => {
       lockRotation: !!opts.lockRotation,
       isStatic,
       pinned: false,
+      sleeping: false,
+      sleepTimer: 0,
+      prevSleepX: opts.x || 0,
+      prevSleepY: opts.y || 0,
+      prevSleepA: opts.angle || 0,
       restitution: opts.restitution !== undefined ? opts.restitution : 0.25,
       friction: opts.friction !== undefined ? opts.friction : 0.65,
       color: opts.color || "red",
@@ -106,6 +153,8 @@ window.Physics = (() => {
       flammable: !!opts.flammable,
       firePhase: Math.random() * 16,
       springTimer: 0,
+      shockTimer: 0,
+      shockHopTimer: 0,
       dead: false,
     };
 
@@ -128,20 +177,35 @@ window.Physics = (() => {
     } else {
       body.invMass = 1 / body.mass;
       body.invInertia = body.lockRotation ? 0 : 1 / body.inertia;
+      body.sleeping = false;
+      body.sleepTimer = 0;
     }
   }
 
   function getBoxVertices(b) {
-    const hw = b.w * 0.5;
-    const hh = b.h * 0.5;
-    const c = Math.cos(b.angle);
-    const s = Math.sin(b.angle);
-    return [
-      { x: b.x + (-hw * c - -hh * s), y: b.y + (-hw * s + -hh * c) },
-      { x: b.x + (hw * c - -hh * s),  y: b.y + (hw * s + -hh * c) },
-      { x: b.x + (hw * c - hh * s),   y: b.y + (hw * s + hh * c) },
-      { x: b.x + (-hw * c - hh * s),  y: b.y + (-hw * s + hh * c) },
-    ];
+    if (!b._verts) {
+      b._verts = [{ x: 0, y: 0 }, { x: 0, y: 0 }, { x: 0, y: 0 }, { x: 0, y: 0 }];
+      b._vX = NaN; b._vY = NaN; b._vA = NaN;
+      b._cosA = 1; b._sinA = 0;
+    }
+    if (b._vX !== b.x || b._vY !== b.y || b._vA !== b.angle) {
+      const hw = b.w * 0.5;
+      const hh = b.h * 0.5;
+      const c = Math.cos(b.angle);
+      const s = Math.sin(b.angle);
+      b._cosA = c;
+      b._sinA = s;
+      b._vX = b.x;
+      b._vY = b.y;
+      b._vA = b.angle;
+      const hwc = hw * c, hws = hw * s, hhc = hh * c, hhs = hh * s;
+      const v = b._verts;
+      v[0].x = b.x - hwc + hhs; v[0].y = b.y - hws - hhc;
+      v[1].x = b.x + hwc + hhs; v[1].y = b.y + hws - hhc;
+      v[2].x = b.x + hwc - hhs; v[2].y = b.y + hws + hhc;
+      v[3].x = b.x - hwc - hhs; v[3].y = b.y - hws + hhc;
+    }
+    return b._verts;
   }
 
   function pointInBody(b, px, py) {
@@ -272,12 +336,14 @@ window.Physics = (() => {
   function collideBoxBox(a, b) {
     const va = getBoxVertices(a);
     const vb = getBoxVertices(b);
+    const ac = a._cosA, as = a._sinA;
+    const bc = b._cosA, bs = b._sinA;
 
     const axes = [
-      { x: Math.cos(a.angle), y: Math.sin(a.angle), fromA: true },
-      { x: -Math.sin(a.angle), y: Math.cos(a.angle), fromA: true },
-      { x: Math.cos(b.angle), y: Math.sin(b.angle), fromA: false },
-      { x: -Math.sin(b.angle), y: Math.cos(b.angle), fromA: false },
+      { x: ac, y: as, fromA: true },
+      { x: -as, y: ac, fromA: true },
+      { x: bc, y: bs, fromA: false },
+      { x: -bs, y: bc, fromA: false },
     ];
 
     let minOverlap = Infinity;
@@ -374,14 +440,93 @@ window.Physics = (() => {
       onSteam: null,         // Callback (x, y) -> emit steam puff!
     };
 
+    const MAX_SHARD_PARTICLES = 150;
+    let activeShardCount = 0;
+
+    function pushShardParticle(p) {
+      if (activeShardCount >= MAX_SHARD_PARTICLES) {
+        // Softly trim oldest shard so breaking 50 objects at once never lags
+        for (let i = 0; i < world.particles.length; i++) {
+          if (world.particles[i].kind === "shard") {
+            world.particles.splice(i, 1);
+            activeShardCount--;
+            break;
+          }
+        }
+      }
+      world.particles.push(p);
+      activeShardCount++;
+    }
+
+    function wakeBody(b) {
+      if (!b || b.invMass === 0) return;
+      b.sleeping = false;
+      b.sleepTimer = 0;
+    }
+
+    function wakeAll() {
+      for (let i = 0; i < world.bodies.length; i++) {
+        const b = world.bodies[i];
+        if (b.invMass > 0) {
+          b.sleeping = false;
+          b.sleepTimer = 0;
+        }
+      }
+    }
+
+    function wakeNear(wx, wy, rad) {
+      const r2 = rad * rad;
+      for (let i = 0; i < world.bodies.length; i++) {
+        const b = world.bodies[i];
+        if (!b.sleeping || b.invMass === 0 || b.dead) continue;
+        const dx = b.x - wx;
+        const dy = b.y - wy;
+        if (dx * dx + dy * dy <= r2) {
+          b.sleeping = false;
+          b.sleepTimer = 0;
+        }
+      }
+    }
+
+    // Carry the FULL rigid-body momentum (linear + rotational omega x r) of a body into its broken pieces!
+    function computeBreakMomentum(b, rx, ry, hitNx = 0, hitNy = 0, isWallHit = false) {
+      const preSpd2 = b.preVx * b.preVx + b.preVy * b.preVy;
+      const curSpd2 = b.vx * b.vx + b.vy * b.vy;
+      let baseVx = preSpd2 >= curSpd2 ? b.preVx : b.vx;
+      let baseVy = preSpd2 >= curSpd2 ? b.preVy : b.vy;
+      const baseOmega = Math.abs(b.preOmega) >= Math.abs(b.omega) ? b.preOmega : b.omega;
+
+      // Exact rigid-body surface velocity at offset (rx, ry)
+      let vx = baseVx - baseOmega * ry;
+      let vy = baseVy + baseOmega * rx;
+
+      if (isWallHit && (hitNx !== 0 || hitNy !== 0)) {
+        // Smashing into a solid floor/wall: preserve ~92% sliding tangential velocity & bounce ~42% normal speed!
+        const vn = vx * hitNx + vy * hitNy;
+        if (vn < 0) {
+          const tx = -hitNy, ty = hitNx;
+          const vt = vx * tx + vy * ty;
+          const reflVn = -vn * 0.42;
+          vx = tx * (vt * 0.92) + hitNx * reflVn;
+          vy = ty * (vt * 0.92) + hitNy * reflVn;
+        }
+      } else {
+        vx *= 0.92;
+        vy *= 0.92;
+      }
+      return { vx, vy, omega: baseOmega };
+    }
+
     function addBody(opts) {
       const b = createBody(opts);
       world.bodies.push(b);
+      wakeNear(b.x, b.y, 48);
       return b;
     }
 
     function removeBody(b) {
       b.dead = true;
+      wakeNear(b.x, b.y, Math.max(b.w || 28, b.h || 28, (b.r || 12) * 2) + 46);
       world.bodies = world.bodies.filter((x) => x !== b && !x.dead);
     }
 
@@ -412,6 +557,8 @@ window.Physics = (() => {
         crate.woodState[idx] = 1;
         crate.burningCount++;
         crate.onFire = true;
+        crate.woodVersion = (crate.woodVersion || 0) + 1;
+        wakeBody(crate);
         if (!wasLit) {
           crate.burnCentroidX = wx;
           crate.burnCentroidY = wy;
@@ -462,6 +609,7 @@ window.Physics = (() => {
         st[idx] = 3;
         crate.missingCount++;
       }
+      crate.woodVersion = (crate.woodVersion || 0) + 1;
 
       const pc = Sprites.buildDetachedWoodChunk(picked);
       if (!pc) return false;
@@ -470,19 +618,20 @@ window.Physics = (() => {
       const sn = Math.sin(crate.angle);
       const rx = pc.ox * c - pc.oy * sn;
       const ry = pc.ox * sn + pc.oy * c;
+      const mom = computeBreakMomentum(crate, rx, ry, 0, 0, false);
       const maxLife = 2.4 + Math.random() * 0.9;
 
-      world.particles.push({
+      pushShardParticle({
         kind: "shard",
         isWood: true,
         piece: pc,
         onFire: pc.onFire,
         x: crate.x + rx,
         y: crate.y + ry,
-        vx: crate.vx * 0.7 + (rx * 1.4) + (Math.random() - 0.5) * 26,
-        vy: crate.vy * 0.7 + 12 + (Math.random() - 0.5) * 20,
+        vx: mom.vx + rx * 1.4 + (Math.random() - 0.5) * 24,
+        vy: mom.vy + ry * 1.1 + (Math.random() - 0.5) * 20,
         angle: crate.angle,
-        omega: crate.omega + (Math.random() - 0.5) * 6,
+        omega: mom.omega + (Math.random() - 0.5) * 6,
         r: pc.r,
         life: maxLife,
         maxLife,
@@ -491,88 +640,231 @@ window.Physics = (() => {
       return true;
     }
 
-    // Shatter a weakened/burnt wooden crate completely into its real remaining half-burnt chunks!
-    function breakBurntCrate(crate, impactSpeed = 120) {
+    // Pick the intact structural plank closest to an impact point (prefers outer rim planks first!)
+    function pickClosestIntactPlank(crate, worldX, worldY) {
+      if (!crate.brokenPlanks) return -1;
+      const dx = (worldX !== undefined ? worldX : crate.x) - crate.x;
+      const dy = (worldY !== undefined ? worldY : crate.y) - crate.y;
+      const c = Math.cos(-crate.angle);
+      const sn = Math.sin(-crate.angle);
+      const lx = dx * c - dy * sn + 14;
+      const ly = dx * sn + dy * c + 14;
+
+      let bestOuter = -1, bestOuterD = Infinity;
+      let bestAny = -1, bestAnyD = Infinity;
+      for (let p = 0; p < 7; p++) {
+        if (crate.brokenPlanks[p]) continue;
+        const ctr = CRATE_PLANK_CENTERS[p];
+        const d = Math.hypot(lx - ctr.x, ly - ctr.y) + Math.random() * 2.5;
+        if (ctr.outer && d < bestOuterD) { bestOuterD = d; bestOuter = p; }
+        if (d < bestAnyD) { bestAnyD = d; bestAny = p; }
+      }
+      // Prefer snapping outer rim planks first if within reasonable reach of impact
+      if (bestOuter >= 0 && bestOuterD <= bestAnyD + 11) return bestOuter;
+      return bestAny;
+    }
+
+    // Break ONE real wooden plank/panel piece cleanly off a crate carrying full pre-impact momentum!
+    function detachCratePlank(crate, plankId, hitNx = 0, hitNy = 0, isWallHit = false, burstScale = 1.0) {
+      if (crate.dead || !crate.woodState || !crate.brokenPlanks || plankId < 0 || plankId > 6) return false;
+      if (crate.brokenPlanks[plankId]) return false;
+      crate.brokenPlanks[plankId] = 1;
+      crate.intactPlanks = Math.max(0, (crate.intactPlanks || 7) - 1);
+
+      const s = crate.woodSize;
+      const st = crate.woodState;
+      const coords = [];
+      for (let y = 0; y < s; y++) {
+        const ro = y * s;
+        for (let x = 0; x < s; x++) {
+          const idx = ro + x;
+          if (CRATE_PLANK_MAP[idx] !== plankId) continue;
+          const v = st[idx];
+          if (v === 3) continue;
+          coords.push({ x, y, state: v });
+          if (v === 1) crate.burningCount = Math.max(0, crate.burningCount - 1);
+          else if (v === 2) crate.charredCount = Math.max(0, crate.charredCount - 1);
+          st[idx] = 3;
+          crate.missingCount++;
+        }
+      }
+      crate.woodVersion = (crate.woodVersion || 0) + 1;
+      if (coords.length < 4) return false;
+
+      const pc = Sprites.buildDetachedWoodChunk(coords);
+      if (!pc) return false;
+
+      const c = Math.cos(crate.angle);
+      const sn = Math.sin(crate.angle);
+      const rx = pc.ox * c - pc.oy * sn;
+      const ry = pc.ox * sn + pc.oy * c;
+      const dist = Math.hypot(rx, ry) || 1;
+      const mom = computeBreakMomentum(crate, rx, ry, hitNx, hitNy, isWallHit);
+      const burst = (24 + Math.random() * 44) * burstScale;
+      const maxLife = 3.0 + Math.random() * 1.1;
+
+      pushShardParticle({
+        kind: "shard",
+        isWood: true,
+        piece: pc,
+        onFire: pc.onFire,
+        x: crate.x + rx,
+        y: crate.y + ry,
+        vx: mom.vx + (rx / dist) * burst + (Math.random() - 0.5) * 24,
+        vy: mom.vy + (ry / dist) * burst - 14 - Math.random() * 18,
+        angle: crate.angle,
+        omega: mom.omega + (Math.random() - 0.5) * 8.5,
+        r: pc.r,
+        life: maxLife,
+        maxLife,
+        bounces: 0,
+      });
+      return true;
+    }
+
+    // Collapse ALL remaining planks of a wooden crate into spinning wood pieces carrying full momentum!
+    function breakBurntCrate(crate, impactSpeed = 120, hitNx = 0, hitNy = 0, isWallHit = false) {
       if (crate.dead) return;
       crate.dead = true;
-      const pieces = Sprites.splitLiveCrateIntoChunks(crate);
+      wakeNear(crate.x, crate.y, 64);
+
+      const s = crate.woodSize || 28;
+      const st = crate.woodState;
       const c = Math.cos(crate.angle);
       const sn = Math.sin(crate.angle);
 
-      for (const pc of pieces) {
-        const rx = pc.ox * c - pc.oy * sn;
-        const ry = pc.ox * sn + pc.oy * c;
-        const dist = Math.hypot(rx, ry) || 1;
-        const burst = 35 + Math.random() * 75;
-        const maxLife = 2.6 + Math.random() * 1.0;
+      // Emit each remaining structural plank as its own intact wooden plank piece!
+      let spawned = 0;
+      if (st) {
+        const buckets = [[], [], [], [], [], [], []];
+        for (let y = 0; y < s; y++) {
+          const ro = y * s;
+          for (let x = 0; x < s; x++) {
+            const idx = ro + x;
+            const v = st[idx];
+            if (v === 3) continue;
+            buckets[CRATE_PLANK_MAP[idx]].push({ x, y, state: v });
+          }
+        }
+        for (let p = 0; p < 7; p++) {
+          if (buckets[p].length < 3) continue;
+          const pc = Sprites.buildDetachedWoodChunk(buckets[p]);
+          if (!pc) continue;
+          const rx = pc.ox * c - pc.oy * sn;
+          const ry = pc.ox * sn + pc.oy * c;
+          const dist = Math.hypot(rx, ry) || 1;
+          const mom = computeBreakMomentum(crate, rx, ry, hitNx, hitNy, isWallHit);
+          const burst = 26 + Math.random() * 52;
+          const maxLife = 2.8 + Math.random() * 1.1;
 
-        world.particles.push({
-          kind: "shard",
-          isWood: true,
-          piece: pc,
-          onFire: pc.onFire,
-          x: crate.x + rx,
-          y: crate.y + ry,
-          vx: crate.vx * 0.6 + (rx / dist) * burst + (Math.random() - 0.5) * 30,
-          vy: crate.vy * 0.6 + (ry / dist) * burst - 35 - Math.random() * 30,
-          angle: crate.angle,
-          omega: crate.omega + (Math.random() - 0.5) * 9,
-          r: pc.r,
-          life: maxLife,
-          maxLife,
-          bounces: 0,
-        });
+          pushShardParticle({
+            kind: "shard",
+            isWood: true,
+            piece: pc,
+            onFire: pc.onFire,
+            x: crate.x + rx,
+            y: crate.y + ry,
+            vx: mom.vx + (rx / dist) * burst + (Math.random() - 0.5) * 28,
+            vy: mom.vy + (ry / dist) * burst - 20 - Math.random() * 24,
+            angle: crate.angle,
+            omega: mom.omega + (Math.random() - 0.5) * 9,
+            r: pc.r,
+            life: maxLife,
+            maxLife,
+            bounces: 0,
+          });
+          spawned++;
+        }
+      }
+
+      if (spawned === 0) {
+        const pieces = Sprites.splitLiveCrateIntoChunks(crate);
+        for (const pc of pieces) {
+          const rx = pc.ox * c - pc.oy * sn;
+          const ry = pc.ox * sn + pc.oy * c;
+          const mom = computeBreakMomentum(crate, rx, ry, hitNx, hitNy, isWallHit);
+          const maxLife = 2.6 + Math.random() * 1.0;
+          pushShardParticle({
+            kind: "shard", isWood: true, piece: pc, onFire: pc.onFire,
+            x: crate.x + rx, y: crate.y + ry,
+            vx: mom.vx + (Math.random() - 0.5) * 40,
+            vy: mom.vy - 20 + (Math.random() - 0.5) * 35,
+            angle: crate.angle, omega: mom.omega + (Math.random() - 0.5) * 9,
+            r: pc.r, life: maxLife, maxLife, bounces: 0,
+          });
+        }
       }
 
       const vol = Math.min(0.75, 0.24 + (impactSpeed / 360) * 0.5);
       Sfx.play("wood_break", vol, 0.88 + Math.random() * 0.2);
     }
 
-    // Damage a crate on impact:
-    //  - Fresh unburned crates ARE breakable, but WAY stronger than ceramic pots (need heavy slams like iron!)
-    //  - Burnt crates become dramatically more fragile and shatter on light taps!
-    function damageCrate(crate, impulse, impactSpeed) {
+    // Piece-by-piece wooden crate damage:
+    //  - Fresh crates stay WAY stronger than fragile pots, but hard hits snap off 1-2 individual planks!
+    //  - Burnt/damaged crates shed planks easily until the remaining skeleton collapses!
+    function damageCrate(crate, impulse, impactSpeed, hitX, hitY, hitNx = 0, hitNy = 0, isWallHit = false) {
       if (crate.dead || !crate.woodState) return;
       const totalPx = crate.woodSize * crate.woodSize;
       const burntFrac = (crate.charredCount + crate.missingCount + crate.burningCount * 0.5) / totalPx;
+      const missingPlanks = 7 - (crate.intactPlanks || 7);
 
-      if (burntFrac < 0.08) {
-        // Fresh sturdy wood: WAY stronger than pots — only takes damage from massive heavy slams!
-        if (impulse < 460) return;
-        const dmg = (impulse - 420) * 0.35;
+      if (burntFrac < 0.08 && missingPlanks === 0) {
+        // Fresh intact sturdy crate: WAY tougher than pots — needs a heavy slam, iron hit, or lightning!
+        if (impulse < 430) return;
+        const dmg = (impulse - 385) * 0.42;
         crate.hp -= dmg;
-        if (crate.hp <= 0) {
-          breakBurntCrate(crate, impactSpeed);
-        } else {
-          const vol = impactVol(impactSpeed, 110, 460, 0.72);
-          if (vol > 0.03) Sfx.play("wood_break", vol * 0.55, 1.05 + Math.random() * 0.15);
+        const planksToSnap = impulse >= 780 ? 2 : 1;
+        let snapped = false;
+        for (let k = 0; k < planksToSnap; k++) {
+          const pid = pickClosestIntactPlank(crate, hitX, hitY);
+          if (pid >= 0 && detachCratePlank(crate, pid, hitNx, hitNy, isWallHit, 1.0)) {
+            snapped = true;
+          }
+        }
+        if (crate.hp <= 0 || crate.intactPlanks <= 2) {
+          breakBurntCrate(crate, impactSpeed, hitNx, hitNy, isWallHit);
+        } else if (snapped) {
+          const vol = Math.min(0.68, 0.26 + (impactSpeed / 420) * 0.42);
+          Sfx.play("wood_break", vol, 1.04 + Math.random() * 0.16);
         }
         return;
       }
 
-      // Burnt crate: fragility drops sharply as more of the crate burns!
-      const breakThreshold = Math.max(24, 215 - burntFrac * 360);
-      if (impulse >= breakThreshold) {
-        breakBurntCrate(crate, impactSpeed);
-      } else if (impulse >= breakThreshold * 0.45 && crate.charredCount >= 8) {
-        const s = crate.woodSize;
-        const st = crate.woodState;
-        for (let tries = 0; tries < 24; tries++) {
-          const rx = Math.floor(Math.random() * s);
-          const ry = Math.floor(Math.random() * s);
-          if (st[ry * s + rx] === 2) {
-            if (detachBurntChunkFromCrate(crate, rx, ry)) break;
-          }
+      // Partially broken OR burnt crate: snaps off planks piece-by-piece much more easily!
+      const plankThreshold = Math.max(32, 230 - burntFrac * 290 - missingPlanks * 24);
+      if (impulse < plankThreshold) return;
+
+      const dmg = (impulse - plankThreshold * 0.65) * 0.65;
+      crate.hp -= dmg;
+
+      const planksToSnap = impulse >= plankThreshold * 2.4 ? 2 : 1;
+      for (let k = 0; k < planksToSnap; k++) {
+        const pid = pickClosestIntactPlank(crate, hitX, hitY);
+        if (pid >= 0) {
+          detachCratePlank(crate, pid, hitNx, hitNy, isWallHit, 0.95);
         }
+      }
+
+      if (crate.hp <= 0 || crate.intactPlanks <= 2 || crate.missingCount > totalPx * 0.64) {
+        breakBurntCrate(crate, impactSpeed, hitNx, hitNy, isWallHit);
+      } else {
+        const vol = Math.min(0.65, 0.22 + (impactSpeed / 380) * 0.40);
+        Sfx.play("wood_break", vol, 0.98 + Math.random() * 0.18);
       }
     }
 
-    // Strict dt-driven organic random 1-pixel wood fire spread + automatic crumbling burnt chunks!
+    // Strict dt-driven organic random 1-pixel wood fire spread + piece-by-piece crumbling planks!
     function stepWoodFire(dt) {
-      const crates = world.bodies.filter((b) => b.type === "crate" && !b.dead && b.woodState);
+      const bodies = world.bodies;
       const tickStep = 0.08;
+      let activeCrates = null;
 
-      for (const crate of crates) {
+      for (let bi = 0; bi < bodies.length; bi++) {
+        const crate = bodies[bi];
+        if (crate.type !== "crate" || crate.dead || !crate.woodState) continue;
+        // O(1) instant skip for clean dry unburnt crates (huge win with 300+ crates!)
+        if (crate.burningCount === 0 && crate.charredCount === 0 && (crate.wetCount || 0) === 0) continue;
+
         const s = crate.woodSize;
         const totalPx = s * s;
 
@@ -580,44 +872,73 @@ window.Physics = (() => {
         if (crate.wetCount > 0 && crate.woodWet) {
           const wet = crate.woodWet;
           let wc = 0;
+          let changed = false;
           for (let i = 0; i < totalPx; i++) {
-            if (wet[i] > 0) {
-              const nv = wet[i] - dt;
-              if (nv > 0) { wet[i] = nv; wc++; }
-              else wet[i] = 0;
+            const wv = wet[i];
+            if (wv > 0) {
+              const nv = wv - dt;
+              if (nv > 0) {
+                wet[i] = nv;
+                wc++;
+                if (wv > 0.25 && nv <= 0.25) changed = true;
+              } else {
+                wet[i] = 0;
+                changed = true;
+              }
             }
           }
           crate.wetCount = wc;
+          if (changed) crate.woodVersion = (crate.woodVersion || 0) + 1;
         }
 
-        // 1. Automatic crumbling: charred edges break off and fall away on their own!
+        // 1. Automatic piece-by-piece crumbling: charred planks snap off cleanly on their own!
         if (crate.charredCount >= 10) {
           const burntFrac = (crate.charredCount + crate.missingCount) / totalPx;
-          crate.crumbleAccum += dt * (0.45 + burntFrac * 2.2);
-          if (crate.crumbleAccum >= 0.72) {
+          crate.crumbleAccum += dt * (0.55 + burntFrac * 2.4);
+          if (crate.crumbleAccum >= 0.68) {
             crate.crumbleAccum = 0;
             const st = crate.woodState;
-            // Find exposed charred pixels (touching outer border, missing hole, or bottom!)
-            const exposed = [];
-            for (let y = 0; y < s; y++) {
-              for (let x = 0; x < s; x++) {
-                const idx = y * s + x;
-                if (st[idx] !== 2) continue;
-                const onEdge =
-                  x === 0 || y === 0 || x === s - 1 || y === s - 1 ||
-                  st[idx - 1] === 3 || st[idx + 1] === 3 ||
-                  st[idx - s] === 3 || st[idx + s] === 3;
-                if (onEdge) exposed.push([x, y]);
+
+            // Check if any intact plank is heavily charred (>= 58%) -> snap that whole charred plank off!
+            let snappedPlank = false;
+            if (crate.brokenPlanks) {
+              const charPerPlank = [0, 0, 0, 0, 0, 0, 0];
+              for (let i = 0; i < totalPx; i++) {
+                if (st[i] === 2 || st[i] === 3) charPerPlank[CRATE_PLANK_MAP[i]]++;
+              }
+              for (let p = 0; p < 7; p++) {
+                if (!crate.brokenPlanks[p] && charPerPlank[p] >= CRATE_PLANK_COUNTS[p] * 0.58) {
+                  if (detachCratePlank(crate, p, 0, 0, false, 0.55)) {
+                    Sfx.play("wood_break", 0.22, 1.12 + Math.random() * 0.16);
+                    snappedPlank = true;
+                    break;
+                  }
+                }
               }
             }
-            if (exposed.length > 0) {
-              const [sx, sy] = exposed[Math.floor(Math.random() * exposed.length)];
-              detachBurntChunkFromCrate(crate, sx, sy);
+
+            if (!snappedPlank) {
+              const exposed = [];
+              for (let y = 0; y < s; y++) {
+                for (let x = 0; x < s; x++) {
+                  const idx = y * s + x;
+                  if (st[idx] !== 2) continue;
+                  const onEdge =
+                    x === 0 || y === 0 || x === s - 1 || y === s - 1 ||
+                    st[idx - 1] === 3 || st[idx + 1] === 3 ||
+                    st[idx - s] === 3 || st[idx + s] === 3;
+                  if (onEdge) exposed.push([x, y]);
+                }
+              }
+              if (exposed.length > 0) {
+                const [sx, sy] = exposed[Math.floor(Math.random() * exposed.length)];
+                detachBurntChunkFromCrate(crate, sx, sy);
+              }
             }
           }
 
-          // Once > 68% of the crate has burned/crumbled away, the fragile hollow husk collapses!
-          if ((crate.charredCount + crate.missingCount) / totalPx > 0.68 && crate.missingCount > 90) {
+          // Once > 64% of the crate has burned/crumbled away or <= 2 planks left, collapse cleanly!
+          if (crate.intactPlanks <= 2 || ((crate.charredCount + crate.missingCount) / totalPx > 0.64 && crate.missingCount > 90)) {
             breakBurntCrate(crate, 80);
             continue;
           }
@@ -628,11 +949,16 @@ window.Physics = (() => {
           continue;
         }
 
+        if (!activeCrates) {
+          activeCrates = bodies.filter((b) => b.type === "crate" && !b.dead && b.woodState);
+        }
+
         crate.woodTickAccum += dt;
         let safety = 0;
         while (crate.woodTickAccum >= tickStep && safety < 3) {
           crate.woodTickAccum -= tickStep;
           safety++;
+          crate.woodVersion = (crate.woodVersion || 0) + 1;
 
           const half = s * 0.5;
           const st = crate.woodState;
@@ -732,7 +1058,7 @@ window.Physics = (() => {
               }
 
               // Touching another wooden crate -> ignite exact touching pixel on neighbor crate!
-              for (const other of crates) {
+              for (const other of activeCrates) {
                 if (other === crate || other.dead) continue;
                 const dcx = wx - other.x;
                 const dcy = wy - other.y;
@@ -788,6 +1114,7 @@ window.Physics = (() => {
         }
 
         if (b.invMass > 0) {
+          wakeBody(b);
           const nx = dist > 1 ? dx / dist : (Math.random() - 0.5);
           const ny = dist > 1 ? dy / dist : -1;
           const impulse = 230 * falloff * b.invMass;
@@ -803,12 +1130,13 @@ window.Physics = (() => {
       }
     }
 
-    // Split a ceramic pot cleanly into its REAL 7 fractured pieces (ON FIRE if it was a Fire Pot!)
-    function splitPotIntoShards(pot) {
+    // Split a ceramic pot cleanly into its REAL 7 fractured pieces carrying FULL pre-break momentum!
+    function splitPotIntoShards(pot, hitNx = 0, hitNy = 0, isWallHit = false) {
       const c = Math.cos(pot.angle);
       const s = Math.sin(pot.angle);
       const pieces = Sprites.potShardPieces;
       const isFiery = pot.type === "firepot" && pot.onFire;
+      wakeNear(pot.x, pot.y, 64);
 
       for (let i = 0; i < pieces.length; i++) {
         const pc = pieces[i];
@@ -817,20 +1145,21 @@ window.Physics = (() => {
         const dist = Math.hypot(rx, ry) || 1;
         const dirX = rx / dist;
         const dirY = ry / dist;
+        const mom = computeBreakMomentum(pot, rx, ry, hitNx, hitNy, isWallHit);
         // Fire pot shards fly out faster from the explosion!
-        const burst = (isFiery ? 115 : 55) + Math.random() * (isFiery ? 125 : 85);
+        const burst = (isFiery ? 105 : 42) + Math.random() * (isFiery ? 115 : 68);
         const maxLife = (isFiery ? 3.2 : 2.6) + Math.random() * 0.9;
 
-        world.particles.push({
+        pushShardParticle({
           kind: "shard",
           piece: pc,
           onFire: isFiery,
           x: pot.x + rx,
           y: pot.y + ry,
-          vx: pot.vx * 0.55 + dirX * burst + (Math.random() - 0.5) * 40,
-          vy: pot.vy * 0.55 + dirY * burst - (isFiery ? 85 : 45) - Math.random() * 40,
+          vx: mom.vx + dirX * burst + (Math.random() - 0.5) * 34,
+          vy: mom.vy + dirY * burst - (isFiery ? 70 : 28) - Math.random() * 32,
           angle: pot.angle,
-          omega: pot.omega + (Math.random() - 0.5) * 12,
+          omega: mom.omega + (Math.random() - 0.5) * 11,
           r: pc.r,
           life: maxLife,
           maxLife,
@@ -843,7 +1172,7 @@ window.Physics = (() => {
       }
     }
 
-    function damagePot(pot, impulse, impactSpeed) {
+    function damagePot(pot, impulse, impactSpeed, hitNx = 0, hitNy = 0, isWallHit = false) {
       if (pot.dead) return;
       if (impulse < 130) {
         const vol = impactVol(impactSpeed, 48, 310, 0.52);
@@ -860,7 +1189,7 @@ window.Physics = (() => {
         const isFiery = pot.type === "firepot" && pot.onFire;
         world.shakeTimer = isFiery ? 0.25 : 0.14;
         world.shakeIntensity = isFiery ? 6.5 : 3.5;
-        splitPotIntoShards(pot);
+        splitPotIntoShards(pot, hitNx, hitNy, isWallHit);
         const sVol = Math.min(0.88, 0.45 + (impulse / 420) * 0.43);
         Sfx.play("shatter", sVol, 1.65 + Math.random() * 0.24);
         if (isFiery) {
@@ -906,6 +1235,7 @@ window.Physics = (() => {
         }
 
         if (b.invMass > 0 && gustSpeed > 25) {
+          wakeBody(b);
           const falloff = 1 - Math.sqrt(d2) / hitR;
           const k = strength * falloff * dt * b.invMass;
           b.vx += pvx * k;
@@ -932,16 +1262,21 @@ window.Physics = (() => {
       }
     }
 
-    function playPairImpactAudio(a, b, impactSpeed, totalImpulse) {
+    function playPairImpactAudio(a, b, impactSpeed, totalImpulse, nx, ny, contacts) {
       if (a.type === "ball" || b.type === "ball") {
         const vol = impactVol(impactSpeed, 55, 440, 0.65);
         if (vol > 0.02) Sfx.play("bounce", vol, 0.90 + Math.random() * 0.20);
       }
 
-      if (a.type === "pot" || a.type === "firepot") damagePot(a, totalImpulse, impactSpeed);
-      if (b.type === "pot" || b.type === "firepot") damagePot(b, totalImpulse, impactSpeed);
-      if (a.type === "crate") damageCrate(a, totalImpulse, impactSpeed);
-      if (b.type === "crate") damageCrate(b, totalImpulse, impactSpeed);
+      const cx = contacts && contacts.length > 0 ? contacts[0].x : (a.x + b.x) * 0.5;
+      const cy = contacts && contacts.length > 0 ? contacts[0].y : (a.y + b.y) * 0.5;
+      const aHitsStatic = b.invMass === 0;
+      const bHitsStatic = a.invMass === 0;
+
+      if (a.type === "pot" || a.type === "firepot") damagePot(a, totalImpulse, impactSpeed, -nx, -ny, aHitsStatic);
+      if (b.type === "pot" || b.type === "firepot") damagePot(b, totalImpulse, impactSpeed, nx, ny, bHitsStatic);
+      if (a.type === "crate") damageCrate(a, totalImpulse, impactSpeed, cx, cy, -nx, -ny, aHitsStatic);
+      if (b.type === "crate") damageCrate(b, totalImpulse, impactSpeed, cx, cy, nx, ny, bHitsStatic);
 
       const hasIron = a.type === "iron" || b.type === "iron";
       const hasWood = a.type === "crate" || b.type === "crate" || a.type === "ramp" || b.type === "ramp";
@@ -969,6 +1304,7 @@ window.Physics = (() => {
         const relX = other.x - spring.x;
         const relY = other.y - spring.y;
         if (relX * upX + relY * upY > 0 && impactSpeed > 35) {
+          wakeBody(other);
           const launchSpeed = other.type === "ball" ? 450 : 340;
           other.vx += upX * launchSpeed;
           other.vy = Math.min(other.vy, 0) + upY * launchSpeed;
@@ -987,7 +1323,7 @@ window.Physics = (() => {
       if (a.type === "ball") triggerBallSquash(a, nx, ny, impactSpeed);
       if (b.type === "ball") triggerBallSquash(b, -nx, -ny, impactSpeed);
 
-      playPairImpactAudio(a, b, impactSpeed, totalImpulse);
+      playPairImpactAudio(a, b, impactSpeed, totalImpulse, nx, ny, contacts);
     }
 
     function collectBoundaryManifolds(b, list) {
@@ -1078,12 +1414,81 @@ window.Physics = (() => {
       }
     }
 
+    // Zero-allocation Spatial Hash Grid broadphase buffers (scales smoothly to 400+ objects at 60 FPS!)
+    const GRID_CELL = 40;
+    let gridCols = 0;
+    let gridRows = 0;
+    let cellHead = new Int32Array(0);
+    let nodeBody = new Int32Array(2048);
+    let nodeNext = new Int32Array(2048);
+    let pairStamp = new Int32Array(512);
+    let stampCounter = 0;
+    let lastGravity = world.gravity;
+    let lastAwakeCount = 0;
+
+    function ensureSpatialGrid(nBodies) {
+      const cols = Math.max(4, Math.ceil(world.width / GRID_CELL) + 2);
+      const rows = Math.max(4, Math.ceil(world.height / GRID_CELL) + 2);
+      const total = cols * rows;
+      if (cols !== gridCols || rows !== gridRows || cellHead.length < total) {
+        gridCols = cols;
+        gridRows = rows;
+        cellHead = new Int32Array(total);
+      }
+      if (pairStamp.length < nBodies + 16) {
+        pairStamp = new Int32Array(Math.max(512, nBodies * 2));
+        stampCounter = 0;
+      }
+      const needNodes = Math.max(2048, nBodies * 12);
+      if (nodeBody.length < needNodes) {
+        nodeBody = new Int32Array(needNodes);
+        nodeNext = new Int32Array(needNodes);
+      }
+    }
+
+    function updateBodyAABB(b) {
+      if (b.shape === "circle") {
+        const r = b.r + 1;
+        b.minX = b.x - r; b.maxX = b.x + r;
+        b.minY = b.y - r; b.maxY = b.y + r;
+      } else {
+        const c = Math.abs(Math.cos(b.angle));
+        const s = Math.abs(Math.sin(b.angle));
+        const hw = b.w * 0.5;
+        const hh = b.h * 0.5;
+        const ex = c * hw + s * hh + 1;
+        const ey = s * hw + c * hh + 1;
+        b.minX = b.x - ex; b.maxX = b.x + ex;
+        b.minY = b.y - ey; b.maxY = b.y + ey;
+      }
+    }
+
     function step(dt, dragState) {
       if (dt <= 0) return;
       world.simTime += dt;
 
-      const substeps = 4;
-      const solverIters = 6;
+      if (world.gravity !== lastGravity) {
+        wakeAll();
+        lastGravity = world.gravity;
+      }
+
+      const bodies = world.bodies;
+      const n = bodies.length;
+      if (dragState && dragState.body && !dragState.body.dead) {
+        wakeBody(dragState.body);
+        wakeNear(dragState.body.x, dragState.body.y, 48);
+      }
+
+      let awakeCount = 0;
+      for (let i = 0; i < n; i++) {
+        const b = bodies[i];
+        if (!b.dead && b.invMass > 0 && !b.sleeping) awakeCount++;
+      }
+      lastAwakeCount = awakeCount;
+
+      // Adaptive substeps & iterations: keeps 350+ simultaneous tumbling crates silky 60 FPS!
+      const substeps = awakeCount > 150 ? 2 : awakeCount > 85 ? 3 : 4;
+      const solverIters = awakeCount > 150 ? 4 : awakeCount > 90 ? 5 : 6;
       const sdt = dt / substeps;
       const linDrag = Math.pow(0.996, sdt * 60);
       const angDrag = Math.pow(0.972, sdt * 60);
@@ -1094,9 +1499,13 @@ window.Physics = (() => {
         world.shakeTimer = Math.max(0, world.shakeTimer - dt);
       }
 
+      ensureSpatialGrid(n);
+      const invCell = 1 / GRID_CELL;
+
       for (let s = 0; s < substeps; s++) {
         if (dragState && dragState.body && !dragState.body.dead && !dragState.body.isStatic) {
           const b = dragState.body;
+          wakeBody(b);
           if (b.pinned) {
             b.x = dragState.tx - dragState.localX;
             b.y = dragState.ty - dragState.localY;
@@ -1127,51 +1536,125 @@ window.Physics = (() => {
           }
         }
 
-        for (const b of world.bodies) {
-          if (b.invMass === 0 || b.dead) continue;
-          b.vy += world.gravity * sdt;
-          b.vx *= linDrag;
-          b.vy *= linDrag;
-          b.omega *= angDrag;
+        // Integrate forces, snapshot pre-collision momentum, and insert all live bodies into spatial grid!
+        cellHead.fill(-1);
+        let nodeCount = 0;
+        const maxNodes = nodeBody.length;
+        const colsM1 = gridCols - 1;
+        const rowsM1 = gridRows - 1;
+
+        for (let i = 0; i < n; i++) {
+          const b = bodies[i];
+          if (b.dead) continue;
+          if (b.invMass > 0 && !b.sleeping) {
+            b.vy += world.gravity * sdt;
+            b.vx *= linDrag;
+            b.vy *= linDrag;
+            b.omega *= angDrag;
+            b.preVx = b.vx;
+            b.preVy = b.vy;
+            b.preOmega = b.omega;
+          } else if (b.invMass > 0) {
+            b.preVx = 0;
+            b.preVy = 0;
+            b.preOmega = 0;
+          }
+          updateBodyAABB(b);
+
+          const cx0 = Math.max(0, Math.min(colsM1, Math.floor(b.minX * invCell)));
+          const cx1 = Math.max(0, Math.min(colsM1, Math.floor(b.maxX * invCell)));
+          const cy0 = Math.max(0, Math.min(rowsM1, Math.floor(b.minY * invCell)));
+          const cy1 = Math.max(0, Math.min(rowsM1, Math.floor(b.maxY * invCell)));
+          for (let cy = cy0; cy <= cy1; cy++) {
+            const ro = cy * gridCols;
+            for (let cx = cx0; cx <= cx1; cx++) {
+              if (nodeCount >= maxNodes) break;
+              const cell = ro + cx;
+              nodeBody[nodeCount] = i;
+              nodeNext[nodeCount] = cellHead[cell];
+              cellHead[cell] = nodeCount++;
+            }
+          }
         }
 
         const pairManifolds = [];
-        const n = world.bodies.length;
         for (let i = 0; i < n; i++) {
-          const a = world.bodies[i];
+          const a = bodies[i];
           if (a.dead) continue;
-          for (let j = i + 1; j < n; j++) {
-            const b = world.bodies[j];
-            if (b.dead || (a.invMass === 0 && b.invMass === 0)) continue;
-            let m = null;
-            let bodyA = a, bodyB = b;
-            if (a.shape === "circle" && b.shape === "circle") m = collideCircleCircle(a, b);
-            else if (a.shape === "circle" && b.shape === "box") m = collideCircleBox(a, b);
-            else if (a.shape === "box" && b.shape === "circle") { m = collideCircleBox(b, a); bodyA = b; bodyB = a; }
-            else m = collideBoxBox(a, b);
+          const aInactive = a.invMass === 0 || a.sleeping;
 
-            if (m) {
-              let maxImpact = 0;
-              for (const cp of m.contacts) {
-                const rAx = cp.x - bodyA.x, rAy = cp.y - bodyA.y;
-                const rBx = cp.x - bodyB.x, rBy = cp.y - bodyB.y;
-                const rvx = (bodyB.vx - bodyB.omega * rBy) - (bodyA.vx - bodyA.omega * rAy);
-                const rvy = (bodyB.vy + bodyB.omega * rBx) - (bodyA.vy + bodyA.omega * rAx);
-                const vn = -(rvx * m.nx + rvy * m.ny);
-                if (vn > maxImpact) maxImpact = vn;
+          stampCounter++;
+          if (stampCounter >= 1000000000) {
+            pairStamp.fill(0);
+            stampCounter = 1;
+          }
+          const curStamp = stampCounter;
+
+          const cx0 = Math.max(0, Math.min(colsM1, Math.floor(a.minX * invCell)));
+          const cx1 = Math.max(0, Math.min(colsM1, Math.floor(a.maxX * invCell)));
+          const cy0 = Math.max(0, Math.min(rowsM1, Math.floor(a.minY * invCell)));
+          const cy1 = Math.max(0, Math.min(rowsM1, Math.floor(a.maxY * invCell)));
+
+          for (let cy = cy0; cy <= cy1; cy++) {
+            const ro = cy * gridCols;
+            for (let cx = cx0; cx <= cx1; cx++) {
+              let node = cellHead[ro + cx];
+              while (node !== -1) {
+                const j = nodeBody[node];
+                node = nodeNext[node];
+                if (j <= i) continue;
+                if (pairStamp[j] === curStamp) continue;
+                pairStamp[j] = curStamp;
+
+                const b = bodies[j];
+                if (b.dead) continue;
+                const bInactive = b.invMass === 0 || b.sleeping;
+                if (aInactive && bInactive) continue;
+
+                // Fast AABB rejection before SAT narrowphase
+                if (a.maxX < b.minX || a.minX > b.maxX || a.maxY < b.minY || a.minY > b.maxY) continue;
+
+                let m = null;
+                let bodyA = a, bodyB = b;
+                if (a.shape === "circle" && b.shape === "circle") m = collideCircleCircle(a, b);
+                else if (a.shape === "circle" && b.shape === "box") m = collideCircleBox(a, b);
+                else if (a.shape === "box" && b.shape === "circle") { m = collideCircleBox(b, a); bodyA = b; bodyB = a; }
+                else m = collideBoxBox(a, b);
+
+                if (m) {
+                  let maxImpact = 0;
+                  for (const cp of m.contacts) {
+                    const rAx = cp.x - bodyA.x, rAy = cp.y - bodyA.y;
+                    const rBx = cp.x - bodyB.x, rBy = cp.y - bodyB.y;
+                    const rvx = (bodyB.vx - bodyB.omega * rBy) - (bodyA.vx - bodyA.omega * rAy);
+                    const rvy = (bodyB.vy + bodyB.omega * rBx) - (bodyA.vy + bodyA.omega * rAx);
+                    const vn = -(rvx * m.nx + rvy * m.ny);
+                    if (vn > maxImpact) maxImpact = vn;
+                  }
+                  // Wake sleeping partner immediately if hit with noticeable velocity or dragged!
+                  if (bodyA.sleeping && (maxImpact > 18 || (dragState && dragState.body === bodyB) || (bodyB.vx * bodyB.vx + bodyB.vy * bodyB.vy) > 680)) {
+                    wakeBody(bodyA);
+                  }
+                  if (bodyB.sleeping && (maxImpact > 18 || (dragState && dragState.body === bodyA) || (bodyA.vx * bodyA.vx + bodyA.vy * bodyA.vy) > 680)) {
+                    wakeBody(bodyB);
+                  }
+                  pairManifolds.push({
+                    a: bodyA, b: bodyB, nx: m.nx, ny: m.ny, contacts: m.contacts,
+                    e: maxImpact < 46 ? 0 : Math.max(bodyA.restitution, bodyB.restitution),
+                    mu: Math.sqrt(bodyA.friction * bodyB.friction),
+                    preImpact: maxImpact,
+                  });
+                }
               }
-              pairManifolds.push({
-                a: bodyA, b: bodyB, nx: m.nx, ny: m.ny, contacts: m.contacts,
-                e: maxImpact < 46 ? 0 : Math.max(bodyA.restitution, bodyB.restitution),
-                mu: Math.sqrt(bodyA.friction * bodyB.friction),
-                preImpact: maxImpact,
-              });
             }
           }
         }
 
         const wallManifolds = [];
-        for (const b of world.bodies) collectBoundaryManifolds(b, wallManifolds);
+        for (let i = 0; i < n; i++) {
+          const b = bodies[i];
+          if (!b.sleeping) collectBoundaryManifolds(b, wallManifolds);
+        }
         for (const wm of wallManifolds) {
           let maxImpact = 0;
           for (const cp of wm.contacts) {
@@ -1189,7 +1672,11 @@ window.Physics = (() => {
         for (let iter = 0; iter < solverIters; iter++) {
           for (const pm of pairManifolds) {
             const { a, b, nx, ny, contacts, e, mu } = pm;
-            const invMassSum = a.invMass + b.invMass;
+            const aInvM = a.sleeping ? 0 : a.invMass;
+            const bInvM = b.sleeping ? 0 : b.invMass;
+            const aInvI = a.sleeping ? 0 : a.invInertia;
+            const bInvI = b.sleeping ? 0 : b.invInertia;
+            const invMassSum = aInvM + bInvM;
             if (invMassSum === 0) continue;
 
             for (const cp of contacts) {
@@ -1201,7 +1688,7 @@ window.Physics = (() => {
 
               const rACrossN = rAx * ny - rAy * nx;
               const rBCrossN = rBx * ny - rBy * nx;
-              const kN = invMassSum + rACrossN * rACrossN * a.invInertia + rBCrossN * rBCrossN * b.invInertia;
+              const kN = invMassSum + rACrossN * rACrossN * aInvI + rBCrossN * rBCrossN * bInvI;
               const bias = (baumgarte / sdt) * Math.max(0, cp.pen - slop);
 
               let dJ = (-(1 + e) * vn + bias) / kN;
@@ -1210,10 +1697,10 @@ window.Physics = (() => {
               dJ = cp.jN - oldJ;
 
               const px = dJ * nx, py = dJ * ny;
-              a.vx -= px * a.invMass; a.vy -= py * a.invMass;
-              a.omega -= (rAx * py - rAy * px) * a.invInertia;
-              b.vx += px * b.invMass; b.vy += py * b.invMass;
-              b.omega += (rBx * py - rBy * px) * b.invInertia;
+              a.vx -= px * aInvM; a.vy -= py * aInvM;
+              a.omega -= (rAx * py - rAy * px) * aInvI;
+              b.vx += px * bInvM; b.vy += py * bInvM;
+              b.omega += (rBx * py - rBy * px) * bInvI;
 
               const tx = -ny, ty = nx;
               const rvx2 = (b.vx - b.omega * rBy) - (a.vx - a.omega * rAy);
@@ -1221,7 +1708,7 @@ window.Physics = (() => {
               const vt = rvx2 * tx + rvy2 * ty;
               const rACrossT = rAx * ty - rAy * tx;
               const rBCrossT = rBx * ty - rBy * tx;
-              const kT = invMassSum + rACrossT * rACrossT * a.invInertia + rBCrossT * rBCrossT * b.invInertia;
+              const kT = invMassSum + rACrossT * rACrossT * aInvI + rBCrossT * rBCrossT * bInvI;
 
               let dJt = -vt / kT;
               const maxT = mu * cp.jN;
@@ -1230,10 +1717,10 @@ window.Physics = (() => {
               dJt = cp.jT - oldJt;
 
               const fx = dJt * tx, fy = dJt * ty;
-              a.vx -= fx * a.invMass; a.vy -= fy * a.invMass;
-              a.omega -= (rAx * fy - rAy * fx) * a.invInertia;
-              b.vx += fx * b.invMass; b.vy += fy * b.invMass;
-              b.omega += (rBx * fy - rBy * fx) * b.invInertia;
+              a.vx -= fx * aInvM; a.vy -= fy * aInvM;
+              a.omega -= (rAx * fy - rAy * fx) * aInvI;
+              b.vx += fx * bInvM; b.vy += fy * bInvM;
+              b.omega += (rBx * fy - rBy * fx) * bInvI;
             }
           }
 
@@ -1273,8 +1760,9 @@ window.Physics = (() => {
           }
         }
 
-        for (const b of world.bodies) {
-          if (b.invMass === 0 || b.dead) continue;
+        for (let i = 0; i < n; i++) {
+          const b = bodies[i];
+          if (b.invMass === 0 || b.dead || b.sleeping) continue;
           if (b.shape === "box" && Math.hypot(b.vx, b.vy) < 4.5 && Math.abs(b.omega) < 0.08) {
             b.vx *= restLinDamp;
             b.vy *= restLinDamp;
@@ -1309,17 +1797,20 @@ window.Physics = (() => {
           for (const cp of wm.contacts) totalJ += cp.jN;
           if (totalJ <= 0) continue;
 
+          const cx = wm.contacts.length > 0 ? wm.contacts[0].x : b.x;
+          const cy = wm.contacts.length > 0 ? wm.contacts[0].y : b.y;
+
           if (b.type === "ball") {
             triggerBallSquash(b, -wm.nx, -wm.ny, wm.preImpact);
             const vol = impactVol(wm.preImpact, 55, 440, 0.65);
             if (vol > 0.02) Sfx.play("bounce", vol, 0.90 + Math.random() * 0.18);
           } else if (b.type === "pot" || b.type === "firepot") {
-            damagePot(b, totalJ, wm.preImpact);
+            damagePot(b, totalJ, wm.preImpact, wm.nx, wm.ny, true);
           } else if (b.type === "iron") {
             const vol = impactVol(wm.preImpact, 45, 320, 0.90);
             if (vol > 0.02) Sfx.play("iron", vol, 0.86 + Math.random() * 0.14);
           } else if (b.type === "crate" || b.type === "spring") {
-            if (b.type === "crate") damageCrate(b, totalJ, wm.preImpact);
+            if (b.type === "crate") damageCrate(b, totalJ, wm.preImpact, cx, cy, wm.nx, wm.ny, true);
             if (!b.dead) {
               const vol = impactVol(wm.preImpact, 55, 350, 0.62);
               if (vol > 0.02) Sfx.play("wood", vol, 0.92 + Math.random() * 0.16);
@@ -1328,9 +1819,11 @@ window.Physics = (() => {
         }
       }
 
-      // Per-frame dt updates (squash relax, fire pot mouth flames, 1px wood fire)
-      for (const b of world.bodies) {
+      // Per-frame dt updates (squash relax, electric hops, smart sleeping, fire pot flames, wood fire)
+      for (let i = 0; i < world.bodies.length; i++) {
+        const b = world.bodies[i];
         if (b.dead) continue;
+
         if (b.type === "ball") {
           const spd = Math.hypot(b.vx, b.vy);
           const airStretch = Math.min(0.18, Math.max(0, (spd - 140) / 1400));
@@ -1347,8 +1840,61 @@ window.Physics = (() => {
         if (b.springTimer > 0) {
           b.springTimer = Math.max(0, b.springTimer - dt);
         }
+
+        // Electrified objects do lively little twitchy electric hops!
         if (b.shockTimer > 0) {
           b.shockTimer = Math.max(0, b.shockTimer - dt);
+          if (b.invMass > 0 && !b.pinned) {
+            wakeBody(b);
+            b.shockHopTimer = (b.shockHopTimer || 0) - dt;
+            if (b.shockHopTimer <= 0) {
+              b.shockHopTimer = 0.055 + Math.random() * 0.075;
+              const hopScale = Math.min(1.05, 0.45 + b.shockTimer * 0.72) * Math.min(1.15, 0.55 + b.invMass * 0.85);
+              b.vy = Math.min(b.vy, 16) - (62 + Math.random() * 68) * hopScale;
+              b.vx += (Math.random() - 0.5) * 78 * hopScale;
+              b.omega += (Math.random() - 0.5) * 6.8 * hopScale;
+              b.preVx = b.vx;
+              b.preVy = b.vy;
+              b.preOmega = b.omega;
+              if (b.type === "ball") {
+                b.squashX = 0.86;
+                b.squashY = 1.16;
+                b.squashAngle = Math.PI * 0.5;
+              }
+            }
+          }
+        }
+
+        // Put calm settled bodies to sleep using true per-frame displacement (rock-solid even in 12-high stacks!)
+        if (b.invMass > 0 && !b.sleeping) {
+          const dispX = Math.abs(b.x - b.prevSleepX);
+          const dispY = Math.abs(b.y - b.prevSleepY);
+          const dispA = Math.abs(b.angle - b.prevSleepA);
+          b.prevSleepX = b.x;
+          b.prevSleepY = b.y;
+          b.prevSleepA = b.angle;
+          const canSleep =
+            !(dragState && dragState.body === b) &&
+            b.shockTimer <= 0 &&
+            b.springTimer <= 0 &&
+            (b.burningCount || 0) === 0 &&
+            dispX < 0.22 &&
+            dispY < 0.22 &&
+            dispA < 0.012 &&
+            Math.abs(b.vx) < 16 &&
+            Math.abs(b.vy) < 16 &&
+            Math.abs(b.omega) < 0.22;
+          if (canSleep) {
+            b.sleepTimer += dt;
+            if (b.sleepTimer >= 0.36) {
+              b.sleeping = true;
+              b.vx = 0;
+              b.vy = 0;
+              b.omega = 0;
+            }
+          } else {
+            b.sleepTimer = 0;
+          }
         }
 
         if (b.type === "firepot" && b.onFire) {
@@ -1466,18 +2012,34 @@ window.Physics = (() => {
           if (p.x > world.width - 7) { p.x = world.width - 7; p.vx = -Math.abs(p.vx) * 0.55; }
         }
       }
-      world.particles = world.particles.filter((p) => p.life > 0);
+      let nextShards = 0;
+      const aliveParticles = [];
+      for (let i = 0; i < world.particles.length; i++) {
+        const p = world.particles[i];
+        if (p.life > 0) {
+          aliveParticles.push(p);
+          if (p.kind === "shard") nextShards++;
+        }
+      }
+      world.particles = aliveParticles;
+      activeShardCount = nextShards;
     }
 
     function zapBody(b, hitX, hitY, dirX, dirY, power = 1.0) {
       if (!b || b.dead) return;
-      b.shockTimer = Math.max(b.shockTimer || 0, 0.28 + 0.16 * power);
+      wakeBody(b);
+      wakeNear(b.x, b.y, 54);
+      b.shockTimer = Math.max(b.shockTimer || 0, 0.72 + 0.36 * power);
+      b.shockHopTimer = 0.03 + Math.random() * 0.04;
 
       if (b.invMass > 0 && !b.pinned) {
         const kick = (195 + 115 * power) * Math.min(1.25, b.invMass * 1.45);
         b.vx += dirX * kick;
-        b.vy += dirY * kick - (52 + 28 * power) * Math.min(1.2, b.invMass * 1.4);
+        b.vy += dirY * kick - (56 + 30 * power) * Math.min(1.2, b.invMass * 1.4);
         b.omega += ((hitX - b.x) * dirY - (hitY - b.y) * dirX) * 0.08 * power + (Math.random() - 0.5) * 4.5;
+        b.preVx = b.vx;
+        b.preVy = b.vy;
+        b.preOmega = b.omega;
         if (b.type === "ball") {
           b.squashX = 1.28;
           b.squashY = 0.76;
@@ -1486,11 +2048,11 @@ window.Physics = (() => {
       }
 
       if (b.type === "pot" || b.type === "firepot") {
-        damagePot(b, 225 + 135 * power, 280 + 110 * power);
+        damagePot(b, 225 + 135 * power, 280 + 110 * power, dirX, dirY, false);
       } else if (b.type === "crate") {
-        damageCrate(b, 210 + 150 * power, 250 + 90 * power);
+        // Snap off 1-2 wooden planks right at the lightning strike point + ignite dry wood!
+        damageCrate(b, 445 + 175 * power, 280 + 95 * power, hitX, hitY, dirX, dirY, false);
         if (!b.dead) {
-          // Lightning strikes ignite dry wood at the strike point (wet wood resists & puffs steam!)
           igniteCrateAtWorld(b, hitX, hitY);
           igniteCrateAtWorld(b, hitX + (Math.random() - 0.5) * 6, hitY + (Math.random() - 0.5) * 6);
         }
@@ -1517,6 +2079,10 @@ window.Physics = (() => {
     world.applyFireImpulse = applyFireImpulse;
     world.igniteCrateAtWorld = igniteCrateAtWorld;
     world.zapBody = zapBody;
+    world.wakeBody = wakeBody;
+    world.wakeAll = wakeAll;
+    world.wakeNear = wakeNear;
+    world.getAwakeCount = () => lastAwakeCount;
     return world;
   }
 

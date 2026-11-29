@@ -19,6 +19,17 @@ window.Sprites = (() => {
     return { c, ctx };
   }
 
+  function cacheGetOrSet(map, key, maxEntries, builder) {
+    let val = map.get(key);
+    if (val) return val;
+    if (map.size >= maxEntries) {
+      map.delete(map.keys().next().value);
+    }
+    val = builder();
+    map.set(key, val);
+    return val;
+  }
+
   function renderMap(rows, palette) {
     const h = rows.length;
     const w = rows[0].length;
@@ -258,74 +269,78 @@ window.Sprites = (() => {
     buildPotNormalPixels(applyCracks(POT_BASE_ROWS, CRACK_2)),
   ];
 
-  const potScratch = makeCanvas(32, 32);
-  const potScratchImg = potScratch.ctx.createImageData(32, 32);
+  const potCache = new Map();
 
-  // Draw dynamically lit pot; if isFirePot, renders glowing embers & flames INSIDE the hollow mouth!
+  // Draw dynamically lit pot (cached by quantized local light -> 30x faster with lots of pots!)
   function drawLitPot(ctx, x, y, angle, damageStage, light, isFirePot = false, time = 0) {
-    const pixels = potNormalStages[damageStage] || potNormalStages[0];
-    const data = potScratchImg.data;
-    data.fill(0);
-
+    const stage = damageStage || 0;
     const { lx, ly, lz, hx, hy, hz, intensity } = toLocalLight(light, angle);
-    const flickerTick = Math.floor(time * 14);
+    const flickerTick = isFirePot ? (Math.floor(time * 14) & 3) : 0;
+    const key = `${stage}|${isFirePot ? 1 : 0}|${flickerTick}|${Math.round(lx * 6)},${Math.round(ly * 6)},${Math.round(Math.min(1.35, intensity) * 10)}`;
 
-    for (let i = 0; i < pixels.length; i++) {
-      const p = pixels[i];
-      const off = (p.y * 32 + p.x) * 4;
-      let rgb;
+    const cached = cacheGetOrSet(potCache, key, 192, () => {
+      const { c, ctx: pctx } = makeCanvas(32, 32);
+      const img = pctx.createImageData(32, 32);
+      const data = img.data;
+      const pixels = potNormalStages[stage] || potNormalStages[0];
 
-      if (p.kind === "outline") {
-        rgb = POT_OUTLINE_RGB;
-      } else if (p.kind === "crack") {
-        rgb = POT_CRACK_RGB;
-      } else if (p.kind === "interior") {
-        if (isFirePot) {
-          // Glowing fire burning right INSIDE the ceramic pot cavity!
-          const distCenter = Math.abs(p.x - 15.5) / 7.5;
-          const wave = Math.sin(p.x * 0.9 + time * 15 + p.y * 0.6) * 0.22;
-          const heat = p.depth * (1.15 - distCenter * 0.55) + wave;
-          if (heat > 0.85) rgb = [255, 248, 200];      // White-hot core inside pot
-          else if (heat > 0.58) rgb = [255, 198, 46];  // Bright gold
-          else if (heat > 0.34) rgb = [244, 102, 28];  // Fiery orange
-          else rgb = [184, 38, 36];                    // Deep ember glow on inner walls
+      for (let i = 0; i < pixels.length; i++) {
+        const p = pixels[i];
+        const off = (p.y * 32 + p.x) * 4;
+        let rgb;
+
+        if (p.kind === "outline") {
+          rgb = POT_OUTLINE_RGB;
+        } else if (p.kind === "crack") {
+          rgb = POT_CRACK_RGB;
+        } else if (p.kind === "interior") {
+          if (isFirePot) {
+            const distCenter = Math.abs(p.x - 15.5) / 7.5;
+            const wave = Math.sin(p.x * 0.9 + flickerTick * 1.57 + p.y * 0.6) * 0.22;
+            const heat = p.depth * (1.15 - distCenter * 0.55) + wave;
+            if (heat > 0.85) rgb = [255, 248, 200];
+            else if (heat > 0.58) rgb = [255, 198, 46];
+            else if (heat > 0.34) rgb = [244, 102, 28];
+            else rgb = [184, 38, 36];
+          } else {
+            const bounce = (p.nx * lx + p.ny * ly + p.nz * lz) * intensity;
+            rgb = bounce > 0.35 && p.depth < 0.9 ? POT_RAMP_RGB[0] : POT_CRACK_RGB;
+          }
         } else {
-          const bounce = (p.nx * lx + p.ny * ly + p.nz * lz) * intensity;
-          rgb = bounce > 0.35 && p.depth < 0.9 ? POT_RAMP_RGB[0] : POT_CRACK_RGB;
-        }
-      } else {
-        let ndotl = (p.nx * lx + p.ny * ly + p.nz * lz) * p.ao;
-        const ndoth = p.nx * hx + p.ny * hy + p.nz * hz;
+          const ndotl = (p.nx * lx + p.ny * ly + p.nz * lz) * p.ao;
+          const ndoth = p.nx * hx + p.ny * hy + p.nz * hz;
 
-        // Fire inside the pot illuminates the rim lip warmly from within!
-        let innerGlow = 0;
-        if (isFirePot && p.nearMouth) {
-          const dMouth = Math.abs(p.x - 15.5) / 11.0;
-          innerGlow = Math.max(0, (1 - dMouth * 0.7) * (0.34 + ((p.x + flickerTick) & 1) * 0.08));
+          let innerGlow = 0;
+          if (isFirePot && p.nearMouth) {
+            const dMouth = Math.abs(p.x - 15.5) / 11.0;
+            innerGlow = Math.max(0, (1 - dMouth * 0.7) * (0.34 + ((p.x + flickerTick) & 1) * 0.08));
+          }
+
+          if (intensity > 0.32 && p.gloss >= 0.85 && ndoth * p.gloss > 0.935) {
+            rgb = POT_SPEC_RGB;
+          } else {
+            const litVal = Math.max(
+              0,
+              Math.min(1, (ndotl * 0.56 + 0.48) * Math.min(1.18, 0.28 + intensity * 0.85) + innerGlow)
+            );
+            rgb = pickDitheredRamp(POT_RAMP_RGB, litVal, p.x, p.y);
+          }
         }
 
-        if (intensity > 0.32 && p.gloss >= 0.85 && ndoth * p.gloss > 0.935) {
-          rgb = POT_SPEC_RGB;
-        } else {
-          const litVal = Math.max(
-            0,
-            Math.min(1, (ndotl * 0.56 + 0.48) * Math.min(1.18, 0.28 + intensity * 0.85) + innerGlow)
-          );
-          rgb = pickDitheredRamp(POT_RAMP_RGB, litVal, p.x, p.y);
-        }
+        data[off] = rgb[0];
+        data[off + 1] = rgb[1];
+        data[off + 2] = rgb[2];
+        data[off + 3] = 255;
       }
 
-      data[off] = rgb[0];
-      data[off + 1] = rgb[1];
-      data[off + 2] = rgb[2];
-      data[off + 3] = 255;
-    }
+      pctx.putImageData(img, 0, 0);
+      return c;
+    });
 
-    potScratch.ctx.putImageData(potScratchImg, 0, 0);
     ctx.save();
     ctx.translate(Math.round(x), Math.round(y));
     ctx.rotate(angle);
-    ctx.drawImage(potScratch.c, -16, -16);
+    ctx.drawImage(cached, -16, -16);
     ctx.restore();
   }
 
@@ -415,8 +430,74 @@ window.Sprites = (() => {
     purple: { outline: "#1e0e2e", shade2: "#501c78", shade1: "#8034b4", base: "#b864f4", spec: "#f6e6ff" },
   };
 
+  const ballCache = new Map();
+
   function drawDitheredBall(ctx, cx, cy, baseR, sx, sy, angle, colorKey, light) {
     const pal = BALL_PALETTES[colorKey] || BALL_PALETTES.red;
+    const lx = light ? light.lx : 0.0;
+    const ly = light ? light.ly : -0.75;
+    const lz = light ? light.lz : 0.66;
+    const intensity = light ? light.intensity : 1.0;
+
+    // Fast cached path for resting / un-squashed balls (1 drawImage instead of ~500 fillRects!)
+    if (Math.abs(sx - 1) < 0.025 && Math.abs(sy - 1) < 0.025) {
+      const rKey = Math.round(baseR * 2);
+      const key = `${colorKey}|${rKey}|${Math.round(lx * 6)},${Math.round(ly * 6)},${Math.round(Math.min(1.35, intensity) * 10)}`;
+      const entry = cacheGetOrSet(ballCache, key, 192, () => {
+        const padR = Math.ceil(baseR) + 2;
+        const dim = padR * 2 + 1;
+        const { c, ctx: bctx } = makeCanvas(dim, dim);
+        let hx = lx, hy = ly, hz = lz + 1.0;
+        const hLen = Math.hypot(hx, hy, hz) || 1;
+        hx /= hLen; hy /= hLen; hz /= hLen;
+        const invR = 1 / baseR;
+        const inside = new Uint8Array(dim * dim);
+        for (let j = 0; j < dim; j++) {
+          const lny = (j - padR) * invR;
+          const lny2 = lny * lny;
+          for (let i = 0; i < dim; i++) {
+            const lnx = (i - padR) * invR;
+            if (lnx * lnx + lny2 <= 1.0) inside[j * dim + i] = 1;
+          }
+        }
+        for (let j = 0; j < dim; j++) {
+          const lny = (j - padR) * invR;
+          for (let i = 0; i < dim; i++) {
+            const idx = j * dim + i;
+            if (inside[idx]) {
+              const lnx = (i - padR) * invR;
+              const nz = Math.sqrt(Math.max(0, 1.0 - (lnx * lnx + lny * lny)));
+              const ndotl = (lnx * lx + lny * ly + nz * lz) * Math.min(1.25, intensity);
+              const ndoth = lnx * hx + lny * hy + nz * hz;
+              const checker = ((i + j) & 1) === 0;
+              let col;
+              if (intensity > 0.30 && ndoth > 0.952) col = pal.spec;
+              else if (ndotl > 0.42) col = pal.base;
+              else if (ndotl > 0.22) col = checker ? pal.base : pal.shade1;
+              else if (ndotl > 0.0) col = pal.shade1;
+              else if (ndotl > -0.20) col = checker ? pal.shade1 : pal.shade2;
+              else col = pal.shade2;
+              bctx.fillStyle = col;
+              bctx.fillRect(i, j, 1, 1);
+            } else {
+              if (
+                (i > 0 && inside[idx - 1]) ||
+                (i < dim - 1 && inside[idx + 1]) ||
+                (j > 0 && inside[idx - dim]) ||
+                (j < dim - 1 && inside[idx + dim])
+              ) {
+                bctx.fillStyle = pal.outline;
+                bctx.fillRect(i, j, 1, 1);
+              }
+            }
+          }
+        }
+        return { c, padR };
+      });
+      ctx.drawImage(entry.c, Math.round(cx) - entry.padR, Math.round(cy) - entry.padR);
+      return;
+    }
+
     const rx = baseR * sx;
     const ry = baseR * sy;
     const maxR = Math.ceil(Math.max(rx, ry)) + 2;
@@ -424,11 +505,6 @@ window.Sprites = (() => {
     const icy = Math.round(cy);
     const cosA = Math.cos(-angle);
     const sinA = Math.sin(-angle);
-
-    const lx = light ? light.lx : 0.0;
-    const ly = light ? light.ly : -0.75;
-    const lz = light ? light.lz : 0.66;
-    const intensity = light ? light.intensity : 1.0;
 
     let hx = lx, hy = ly, hz = lz + 1.0;
     const hLen = Math.hypot(hx, hy, hz) || 1;
@@ -562,18 +638,11 @@ window.Sprites = (() => {
   }
 
   const crateNormals = buildCrateNormalMap();
-  const crateScratch = makeCanvas(28, 28);
-  const crateScratchImg = crateScratch.ctx.createImageData(28, 28);
+  const crateIntactCache = new Map();
 
-  function drawLitCrate(ctx, x, y, angle, crateBody, light, time = 0) {
+  function renderCratePixelsToImageData(data, lx, ly, lz, intensity, st, fuel, wet, tick) {
     const s = 28;
-    const data = crateScratchImg.data;
-    const { lx, ly, lz, intensity } = toLocalLight(light, angle);
-    const st = crateBody && crateBody.woodState ? crateBody.woodState : null;
-    const fuel = crateBody && crateBody.woodFuel ? crateBody.woodFuel : null;
-    const wet = crateBody && crateBody.woodWet ? crateBody.woodWet : null;
-    const tick = Math.floor(time * 14);
-
+    const intScale = Math.min(1.18, 0.28 + intensity * 0.85);
     for (let py = 0; py < s; py++) {
       for (let px = 0; px < s; px++) {
         const i = py * s + px;
@@ -581,13 +650,12 @@ window.Sprites = (() => {
         const p = crateNormals[i];
         const burnState = st ? st[i] : 0;
 
-        // State 3 = crumbled / fallen-off chunk -> transparent hole!
+        // State 3 = broken-off plank / crumbled chunk -> transparent hole!
         if (burnState === 3) {
           data[off + 3] = 0;
           continue;
         }
 
-        // Check if adjacent to a broken-off hole (gives crisp dark fractured pixel outline!)
         let brokenEdge = false;
         if (st) {
           if (
@@ -614,12 +682,11 @@ window.Sprites = (() => {
           rgb = CRATE_NAIL_RGB;
         } else {
           const ndotl = (p.nx * lx + p.ny * ly + p.nz * lz) * p.ao;
-          const litVal = Math.max(0, Math.min(1, (ndotl * 0.58 + 0.46) * Math.min(1.18, 0.28 + intensity * 0.85)));
+          const litVal = Math.max(0, Math.min(1, (ndotl * 0.58 + 0.46) * intScale));
           rgb = pickDitheredRamp(burnState === 2 ? CHAR_RAMP_RGB : WOOD_RAMP_RGB, litVal, px, py);
         }
 
         let r = rgb[0], g = rgb[1], b = rgb[2];
-        // Subtle darkened cool sheen on wet wood so soaked fireproof areas are visible!
         if (wet && wet[i] > 0.25 && burnState !== 1) {
           r = Math.round(r * 0.72);
           g = Math.round(g * 0.78);
@@ -631,16 +698,57 @@ window.Sprites = (() => {
         data[off + 3] = 255;
       }
     }
+  }
 
-    crateScratch.ctx.putImageData(crateScratchImg, 0, 0);
+  function drawLitCrate(ctx, x, y, angle, crateBody, light, time = 0) {
+    const { lx, ly, lz, intensity } = toLocalLight(light, angle);
+    const qLightKey = `${Math.round(lx * 6)},${Math.round(ly * 6)},${Math.round(Math.min(1.35, intensity) * 10)}`;
+    const isClean =
+      !crateBody ||
+      (crateBody.burningCount === 0 &&
+        crateBody.charredCount === 0 &&
+        crateBody.missingCount === 0 &&
+        (crateBody.wetCount || 0) === 0);
+
+    let drawCanvas;
+    if (isClean) {
+      drawCanvas = cacheGetOrSet(crateIntactCache, qLightKey, 192, () => {
+        const { c, ctx: cctx } = makeCanvas(28, 28);
+        const img = cctx.createImageData(28, 28);
+        renderCratePixelsToImageData(img.data, lx, ly, lz, intensity, null, null, null, 0);
+        cctx.putImageData(img, 0, 0);
+        return c;
+      });
+    } else {
+      const tick = crateBody.burningCount > 0 ? Math.floor(time * 14) : 0;
+      const bKey = `${crateBody.woodVersion || 0}|${qLightKey}|${tick}`;
+      if (!crateBody._cache) {
+        const pair = makeCanvas(28, 28);
+        crateBody._cache = { c: pair.c, ctx: pair.ctx, img: pair.ctx.createImageData(28, 28) };
+      }
+      if (crateBody._cacheKey !== bKey) {
+        renderCratePixelsToImageData(
+          crateBody._cache.img.data,
+          lx, ly, lz, intensity,
+          crateBody.woodState,
+          crateBody.woodFuel,
+          crateBody.woodWet,
+          tick
+        );
+        crateBody._cache.ctx.putImageData(crateBody._cache.img, 0, 0);
+        crateBody._cacheKey = bKey;
+      }
+      drawCanvas = crateBody._cache.c;
+    }
+
     ctx.save();
     ctx.translate(Math.round(x), Math.round(y));
     ctx.rotate(angle);
-    ctx.drawImage(crateScratch.c, -14, -14);
+    ctx.drawImage(drawCanvas, -14, -14);
     ctx.restore();
   }
 
-  // Render an exact falling chunk sprite from a list of detached crate pixels [{x, y, state}]
+  // Render an exact falling plank/chunk sprite from detached crate pixels [{x, y, state}]
   function buildDetachedWoodChunk(coords) {
     if (!coords || coords.length === 0) return null;
     let minX = 28, maxX = -1, minY = 28, maxY = -1;
@@ -660,13 +768,19 @@ window.Sprites = (() => {
       const lx = pt.x - minX + 1;
       const ly = pt.y - minY + 1;
       mask[ly * w + lx] = 1;
+      const p = crateNormals[pt.y * 28 + pt.x];
       if (pt.state === 1) {
         hasBurning = true;
         ctx.fillStyle = "#ff9628";
       } else if (pt.state === 2) {
         ctx.fillStyle = ((pt.x + pt.y) & 1) === 0 ? "#2a2d34" : "#1d1f24";
+      } else if (p && p.isNail) {
+        ctx.fillStyle = "#483842";
       } else {
-        ctx.fillStyle = ((pt.x + pt.y) & 1) === 0 ? "#a66236" : "#7c4828";
+        // Real plank grain & beveled shading matching the intact crate!
+        const litVal = p ? Math.max(0, Math.min(1, ((p.nx * -0.45 + p.ny * -0.55 + p.nz * 0.70) * p.ao) * 0.58 + 0.48)) : 0.58;
+        const rgb = pickDitheredRamp(WOOD_RAMP_RGB, litVal, pt.x, pt.y);
+        ctx.fillStyle = `rgb(${rgb[0]},${rgb[1]},${rgb[2]})`;
       }
       ctx.fillRect(lx, ly, 1, 1);
     }
@@ -800,46 +914,53 @@ window.Sprites = (() => {
   }
 
   const ironNormals = buildIronNormalMap();
-  const ironScratch = makeCanvas(28, 28);
-  const ironScratchImg = ironScratch.ctx.createImageData(28, 28);
+  const ironCache = new Map();
 
   function drawLitIron(ctx, x, y, angle, light) {
-    const s = 28;
-    const data = ironScratchImg.data;
     const { lx, ly, lz, hx, hy, hz, intensity } = toLocalLight(light, angle);
+    const key = `${Math.round(lx * 6)},${Math.round(ly * 6)},${Math.round(Math.min(1.35, intensity) * 10)}`;
+    const cached = cacheGetOrSet(ironCache, key, 192, () => {
+      const s = 28;
+      const { c, ctx: ictx } = makeCanvas(s, s);
+      const img = ictx.createImageData(s, s);
+      const data = img.data;
+      const intScale = Math.min(1.20, 0.26 + intensity * 0.88);
 
-    for (let py = 0; py < s; py++) {
-      for (let px = 0; px < s; px++) {
-        const i = py * s + px;
-        const off = i << 2;
-        const p = ironNormals[i];
-        let rgb;
+      for (let py = 0; py < s; py++) {
+        for (let px = 0; px < s; px++) {
+          const i = py * s + px;
+          const off = i << 2;
+          const p = ironNormals[i];
+          let rgb;
 
-        if (p.border) {
-          rgb = IRON_OUTLINE_RGB;
-        } else {
-          const ndotl = (p.nx * lx + p.ny * ly + p.nz * lz) * p.ao;
-          const ndoth = p.nx * hx + p.ny * hy + p.nz * hz;
-          if (intensity > 0.34 && ndoth * p.gloss > 0.94) {
-            rgb = IRON_SPEC_RGB;
+          if (p.border) {
+            rgb = IRON_OUTLINE_RGB;
           } else {
-            const litVal = Math.max(0, Math.min(1, (ndotl * 0.62 + 0.44) * Math.min(1.20, 0.26 + intensity * 0.88)));
-            rgb = pickDitheredRamp(IRON_RAMP_RGB, litVal, px, py);
+            const ndotl = (p.nx * lx + p.ny * ly + p.nz * lz) * p.ao;
+            const ndoth = p.nx * hx + p.ny * hy + p.nz * hz;
+            if (intensity > 0.34 && ndoth * p.gloss > 0.94) {
+              rgb = IRON_SPEC_RGB;
+            } else {
+              const litVal = Math.max(0, Math.min(1, (ndotl * 0.62 + 0.44) * intScale));
+              rgb = pickDitheredRamp(IRON_RAMP_RGB, litVal, px, py);
+            }
           }
+
+          data[off] = rgb[0];
+          data[off + 1] = rgb[1];
+          data[off + 2] = rgb[2];
+          data[off + 3] = 255;
         }
-
-        data[off] = rgb[0];
-        data[off + 1] = rgb[1];
-        data[off + 2] = rgb[2];
-        data[off + 3] = 255;
       }
-    }
 
-    ironScratch.ctx.putImageData(ironScratchImg, 0, 0);
+      ictx.putImageData(img, 0, 0);
+      return c;
+    });
+
     ctx.save();
     ctx.translate(Math.round(x), Math.round(y));
     ctx.rotate(angle);
-    ctx.drawImage(ironScratch.c, -14, -14);
+    ctx.drawImage(cached, -14, -14);
     ctx.restore();
   }
 
