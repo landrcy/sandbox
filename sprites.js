@@ -2246,6 +2246,410 @@ window.Sprites = (() => {
   }
 
   // =========================================================================
+  // 5M. MOTORIZED CONVEYOR BELT, SPINNER, PINBALL BUMPER, CANNON, SPIKES, SPONGE
+  // =========================================================================
+  function drawLitConveyor(ctx, x, y, w, h, angle, turbo, light, simTime) {
+    const hw = Math.round(w * 0.5);
+    const hh = Math.round(h * 0.5);
+    const rw = hw * 2;
+    const rh = hh * 2;
+    const speed = turbo ? 76 : 36;
+    const scroll = Math.floor(simTime * speed) % 8;
+
+    ctx.save();
+    ctx.translate(Math.round(x), Math.round(y));
+    ctx.rotate(angle);
+
+    // Outer dark steel frame
+    ctx.fillStyle = turbo ? "#26a8e8" : "#14101a";
+    ctx.fillRect(-hw, -hh, rw, rh);
+    // Dark rubber tread belt
+    ctx.fillStyle = "#2b2a36";
+    ctx.fillRect(-hw + 1, -hh + 1, rw - 2, rh - 2);
+    // Lit top tread highlight strip
+    ctx.fillStyle = light && light.intensity > 0.45 ? "#48485c" : "#363544";
+    ctx.fillRect(-hw + 2, -hh + 1, rw - 4, 2);
+    // Steel side girder rails
+    ctx.fillStyle = "#6c7692";
+    ctx.fillRect(-hw + 3, -1, rw - 6, 2);
+
+    // Scrolling directional chevron arrows (>>>) along the belt!
+    ctx.fillStyle = turbo ? "#74f0ff" : "#ffbe2e";
+    for (let px = -hw + 6 + scroll; px < hw - 6; px += 8) {
+      ctx.fillRect(px - 2, -hh + 2, 2, 1);
+      ctx.fillRect(px - 1, -hh + 3, 2, 1);
+      ctx.fillRect(px, -hh + 4, 2, 1);
+      ctx.fillRect(px - 1, -hh + 5, 2, 1);
+      ctx.fillRect(px - 2, -hh + 6, 2, 1);
+    }
+
+    // Spinning steel rollers at left & right belt ends
+    const rPhase = Math.floor(simTime * (turbo ? 24 : 12)) & 1;
+    for (const rx of [-hw + 4, hw - 4]) {
+      ctx.fillStyle = "#181420";
+      ctx.fillRect(rx - 3, -3, 6, 6);
+      ctx.fillStyle = "#9aa8c4";
+      ctx.fillRect(rx - 2, -2, 4, 4);
+      ctx.fillStyle = "#e8f2ff";
+      if (rPhase === 0) {
+        ctx.fillRect(rx - 2, 0, 4, 1);
+      } else {
+        ctx.fillRect(rx, -2, 1, 4);
+      }
+    }
+    ctx.restore();
+  }
+
+  function drawLitSpinner(ctx, x, y, w, h, angle, turbo, light) {
+    const hw = Math.round(w * 0.5);
+    const hh = Math.round(h * 0.5);
+    const lit = light ? light.intensity : 1.0;
+
+    ctx.save();
+    ctx.translate(Math.round(x), Math.round(y));
+    ctx.rotate(angle);
+
+    // Steel rotor bar outline & body
+    ctx.fillStyle = turbo ? "#48e2ff" : "#16121e";
+    ctx.fillRect(-hw, -hh, hw * 2, hh * 2);
+    ctx.fillStyle = lit > 0.4 ? "#7b88a8" : "#545d74";
+    ctx.fillRect(-hw + 1, -hh + 1, hw * 2 - 2, hh * 2 - 2);
+    ctx.fillStyle = lit > 0.4 ? "#c4d2ea" : "#808ca6";
+    ctx.fillRect(-hw + 1, -hh + 1, hw * 2 - 2, 2);
+    ctx.fillStyle = "#3c4358";
+    ctx.fillRect(-hw + 1, hh - 3, hw * 2 - 2, 2);
+
+    // Caution hazard stripes on blade tips!
+    const tipCol = turbo ? "#74f4ff" : "#ffbe2e";
+    for (const sx of [-hw + 2, -hw + 8, hw - 12, hw - 6]) {
+      ctx.fillStyle = tipCol;
+      ctx.fillRect(sx, -hh + 2, 4, hh * 2 - 4);
+    }
+
+    // Raised brass central gear hub
+    ctx.fillStyle = "#1a1018";
+    ctx.fillRect(-7, -7, 14, 14);
+    ctx.fillStyle = "#c88e3a";
+    ctx.fillRect(-6, -6, 12, 12);
+    ctx.fillStyle = "#f8d474";
+    ctx.fillRect(-5, -5, 10, 3);
+    ctx.fillStyle = "#6e4620";
+    ctx.fillRect(-5, 3, 10, 2);
+    // Center bolt
+    ctx.fillStyle = "#dce6f8";
+    ctx.fillRect(-2, -2, 4, 4);
+    ctx.restore();
+  }
+
+  const bumperCache = new Map();
+
+  function drawLitBumper(ctx, x, y, r, hitTimer, light) {
+    const active = hitTimer > 0 ? 1 : 0;
+    const rad = Math.round(r) + (active ? 2 : 0);
+    const { lx, ly, intensity } = toLocalLight(light, 0);
+    const key = `${rad}|${active}|${Math.round(lx * 4)},${Math.round(ly * 4)},${Math.round(Math.min(1.35, intensity) * 8)}`;
+
+    const cached = cacheGetOrSet(bumperCache, key, 128, () => {
+      const dim = (rad + 2) * 2 + 1;
+      const mid = rad + 2;
+      const { c, ctx: bctx } = makeCanvas(dim, dim);
+      const img = bctx.createImageData(dim, dim);
+      const data = img.data;
+      const intScale = Math.min(1.25, 0.40 + intensity * 0.80);
+
+      for (let py = 0; py < dim; py++) {
+        for (let px = 0; px < dim; px++) {
+          const dx = px - mid;
+          const dy = py - mid;
+          const dist = Math.hypot(dx, dy);
+          if (dist > rad + 1.2) continue;
+          const off = (py * dim + px) << 2;
+          let rgb;
+          if (dist > rad - 0.2) {
+            rgb = [24, 14, 24]; // Crisp dark outer rim
+          } else if (dist > rad - 3.2) {
+            // Gleaming steel bumper ring
+            const lit = Math.max(0, Math.min(1, ((dx / rad) * lx + (dy / rad) * ly) * 0.55 + 0.58));
+            rgb = pickDitheredRamp(active ? BRASS_RAMP_RGB : IRON_RAMP_RGB, lit * intScale, px, py);
+          } else if (dist < 4.4) {
+            // Bright gold/white arcade star cap
+            rgb = active ? [255, 255, 240] : [255, 212, 76];
+          } else {
+            // Glowing ruby arcade dome (flashes blazing gold-orange when hit!)
+            const nx = (dx / rad) * 0.85;
+            const ny = (dy / rad) * 0.85;
+            const nz = Math.sqrt(Math.max(0.1, 1 - nx * nx - ny * ny));
+            const ndotl = nx * lx + ny * ly + nz * 0.66;
+            const lit = Math.max(0, Math.min(1, (ndotl * 0.60 + 0.52) * intScale));
+            rgb = active
+              ? pickDitheredRamp([[244, 122, 34], [255, 186, 56], [255, 236, 140], [255, 255, 240]], lit, px, py)
+              : pickDitheredRamp(TNT_RED_RAMP, lit, px, py);
+          }
+          data[off] = rgb[0]; data[off + 1] = rgb[1]; data[off + 2] = rgb[2]; data[off + 3] = 255;
+        }
+      }
+      bctx.putImageData(img, 0, 0);
+      return { c, mid };
+    });
+
+    ctx.drawImage(cached.c, Math.round(x) - cached.mid, Math.round(y) - cached.mid);
+  }
+
+  const cannonScratch = makeCanvas(34, 24);
+
+  function drawLitCannon(ctx, x, y, angle, recoil, light) {
+    const cctx = cannonScratch.ctx;
+    cctx.clearRect(0, 0, 34, 24);
+    const { lx, ly, intensity } = toLocalLight(light, angle);
+    const intScale = Math.min(1.22, 0.34 + intensity * 0.84);
+    const shift = Math.round((recoil || 0) * 4);
+
+    // Tapered cast-iron cannon barrel pointing right (+X)
+    const bx0 = 5 - shift;
+    cctx.fillStyle = "#120e18";
+    cctx.fillRect(bx0 - 1, 3, 25, 18);
+    // Round breech knob at rear
+    cctx.fillRect(bx0 - 4, 8, 4, 8);
+    cctx.fillStyle = "#5c667e";
+    cctx.fillRect(bx0 - 3, 9, 3, 6);
+
+    for (let py = 4; py <= 19; py++) {
+      const ny = (py - 11.5) / 8;
+      const lit = Math.max(0, Math.min(1, (ny * ly * 0.65 + 0.45) * intScale));
+      const col = pickDitheredRamp(IRON_RAMP_RGB, lit * 0.72, 12, py);
+      cctx.fillStyle = `rgb(${col[0]},${col[1]},${col[2]})`;
+      cctx.fillRect(bx0, py, 23, 1);
+    }
+
+    // Gleaming brass reinforcing rings + flared muzzle rim
+    for (const rx of [bx0 + 4, bx0 + 14, bx0 + 21]) {
+      const rw = rx === bx0 + 21 ? 4 : 3;
+      const ry0 = rx === bx0 + 21 ? 2 : 3;
+      const rh = rx === bx0 + 21 ? 20 : 18;
+      cctx.fillStyle = "#1a1014";
+      cctx.fillRect(rx - 1, ry0, rw + 2, rh);
+      for (let py = ry0 + 1; py < ry0 + rh - 1; py++) {
+        const ny = (py - 11.5) / 9;
+        const lit = Math.max(0, Math.min(1, (ny * ly * 0.65 + 0.56) * intScale));
+        const col = pickDitheredRamp(BRASS_RAMP_RGB, lit, rx, py);
+        cctx.fillStyle = `rgb(${col[0]},${col[1]},${col[2]})`;
+        cctx.fillRect(rx, py, rw, 1);
+      }
+    }
+
+    // Dark cannon muzzle bore opening
+    cctx.fillStyle = "#0e0a12";
+    cctx.fillRect(bx0 + 24, 5, 2, 14);
+
+    // Wooden mount wheel/pivot hub in center
+    cctx.fillStyle = "#1c1014";
+    cctx.fillRect(10, 14, 10, 9);
+    cctx.fillStyle = "#8a5230";
+    cctx.fillRect(11, 15, 8, 7);
+    cctx.fillStyle = "#d49052";
+    cctx.fillRect(11, 15, 8, 2);
+    cctx.fillStyle = "#f2c868";
+    cctx.fillRect(14, 17, 2, 2);
+
+    ctx.save();
+    ctx.translate(Math.round(x), Math.round(y));
+    ctx.rotate(angle);
+    ctx.drawImage(cannonScratch.c, -17, -12);
+    ctx.restore();
+  }
+
+  const cannonballCache = new Map();
+
+  function drawLitCannonball(ctx, x, y, r, light) {
+    const rad = Math.round(r);
+    const { lx, ly, lz, hx, hy, hz, intensity } = toLocalLight(light, 0);
+    const key = `${rad}|${Math.round(lx * 5)},${Math.round(ly * 5)},${Math.round(Math.min(1.35, intensity) * 8)}`;
+    const cached = cacheGetOrSet(cannonballCache, key, 128, () => {
+      const dim = (rad + 2) * 2 + 1;
+      const mid = rad + 2;
+      const { c, ctx: bctx } = makeCanvas(dim, dim);
+      const img = bctx.createImageData(dim, dim);
+      const data = img.data;
+      const intScale = Math.min(1.22, 0.25 + intensity * 0.85);
+      for (let py = 0; py < dim; py++) {
+        for (let px = 0; px < dim; px++) {
+          const dx = (px - mid) / rad;
+          const dy = (py - mid) / rad;
+          const d2 = dx * dx + dy * dy;
+          if (d2 > 1.25) continue;
+          const off = (py * dim + px) << 2;
+          let rgb;
+          if (d2 > 0.96) {
+            rgb = [14, 12, 20];
+          } else {
+            const nz = Math.sqrt(Math.max(0.05, 1 - d2));
+            const ndotl = dx * lx + dy * ly + nz * lz;
+            const ndoth = dx * hx + dy * hy + nz * hz;
+            if (intensity > 0.30 && ndoth > 0.93) rgb = [228, 238, 255];
+            else rgb = pickDitheredRamp(IRON_RAMP_RGB, Math.max(0, Math.min(1, (ndotl * 0.58 + 0.34) * intScale)), px, py);
+          }
+          data[off] = rgb[0]; data[off + 1] = rgb[1]; data[off + 2] = rgb[2]; data[off + 3] = 255;
+        }
+      }
+      bctx.putImageData(img, 0, 0);
+      return { c, mid };
+    });
+    ctx.drawImage(cached.c, Math.round(x) - cached.mid, Math.round(y) - cached.mid);
+  }
+
+  // Spikes (`14x28`, base on -X side, 5 razor metallic spikes pointing along +X!)
+  const spikesCache = new Map();
+
+  function drawLitSpikes(ctx, x, y, angle, light) {
+    const { lx, ly, intensity } = toLocalLight(light, angle);
+    const key = `${Math.round(lx * 4)},${Math.round(ly * 4)},${Math.round(Math.min(1.35, intensity) * 8)}`;
+    const cached = cacheGetOrSet(spikesCache, key, 128, () => {
+      const w = 14, h = 28;
+      const { c, ctx: sctx } = makeCanvas(w, h);
+      const intScale = Math.min(1.22, 0.34 + intensity * 0.84);
+      // Heavy riveted base plate on left (x=0..4)
+      sctx.fillStyle = "#14101a";
+      sctx.fillRect(0, 0, 5, h);
+      sctx.fillStyle = "#5c647c";
+      sctx.fillRect(1, 1, 3, h - 2);
+      sctx.fillStyle = "#98a6c4";
+      sctx.fillRect(1, 1, 1, h - 2);
+      // 5 razor-sharp metallic pixel spikes pointing right (+X)
+      for (let k = 0; k < 5; k++) {
+        const cy = 3 + k * 5.5;
+        for (let px = 4; px < w; px++) {
+          const t = (px - 4) / (w - 5);
+          const half = Math.max(0, Math.round((1 - t) * 2.4));
+          for (let dy = -half; dy <= half; dy++) {
+            const py = Math.round(cy + dy);
+            if (py < 0 || py >= h) continue;
+            const isEdge = Math.abs(dy) === half || px === w - 1;
+            if (isEdge && px < w - 1 && dy > 0) {
+              sctx.fillStyle = "#1c1826";
+            } else {
+              const lit = Math.max(0, Math.min(1, ((dy < 0 ? 0.82 : 0.42) + lx * 0.25 - ly * 0.2) * intScale));
+              const col = pickDitheredRamp(IRON_RAMP_RGB, Math.min(1, lit + t * 0.22), px, py);
+              sctx.fillStyle = `rgb(${col[0]},${col[1]},${col[2]})`;
+            }
+            sctx.fillRect(px, py, 1, 1);
+          }
+        }
+      }
+      return c;
+    });
+
+    ctx.save();
+    ctx.translate(Math.round(x), Math.round(y));
+    ctx.rotate(angle);
+    ctx.drawImage(cached, -7, -14);
+    ctx.restore();
+  }
+
+  // Absorbent Porous Sea Sponge (`28x28`, shifts from fluffy dry yellow to wet heavy ochre!)
+  const SPONGE_DRY_RAMP = [
+    [144, 104, 24],
+    [194, 150, 36],
+    [234, 196, 56],
+    [254, 232, 102],
+    [255, 248, 174],
+  ];
+  const SPONGE_WET_RAMP = [
+    [76, 56, 20],
+    [112, 86, 30],
+    [152, 120, 42],
+    [190, 158, 66],
+    [224, 198, 114],
+  ];
+  const SPONGE_PORES = [
+    [6, 6, 2], [18, 7, 2], [11, 13, 3], [21, 15, 2], [7, 20, 2], [16, 21, 2], [22, 22, 1], [13, 5, 1],
+  ];
+  const spongeCache = new Map();
+
+  function drawLitSponge(ctx, x, y, angle, wetFrac, light) {
+    const wStep = Math.round(Math.max(0, Math.min(1, wetFrac || 0)) * 3);
+    const { lx, ly, lz, intensity } = toLocalLight(light, angle);
+    const key = `${wStep}|${Math.round(lx * 5)},${Math.round(ly * 5)},${Math.round(Math.min(1.35, intensity) * 8)}`;
+    const cached = cacheGetOrSet(spongeCache, key, 192, () => {
+      const s = 28;
+      const { c, ctx: sctx } = makeCanvas(s, s);
+      const img = sctx.createImageData(s, s);
+      const data = img.data;
+      const intScale = Math.min(1.22, 0.34 + intensity * 0.84);
+      const wetT = wStep / 3;
+
+      for (let py = 0; py < s; py++) {
+        for (let px = 0; px < s; px++) {
+          // Soft rounded sponge corners
+          if ((px === 0 || px === s - 1) && (py === 0 || py === s - 1)) continue;
+          const off = (py * s + px) << 2;
+          const border = px === 0 || py === 0 || px === s - 1 || py === s - 1;
+          if (border) {
+            data[off] = Math.round(68 - wetT * 26);
+            data[off + 1] = Math.round(46 - wetT * 18);
+            data[off + 2] = 18;
+            data[off + 3] = 255;
+            continue;
+          }
+          let inPore = false;
+          let poreEdge = false;
+          for (let k = 0; k < SPONGE_PORES.length; k++) {
+            const d = Math.hypot(px - SPONGE_PORES[k][0], py - SPONGE_PORES[k][1]);
+            if (d < SPONGE_PORES[k][2] - 0.3) { inPore = true; break; }
+            if (d < SPONGE_PORES[k][2] + 0.7) poreEdge = true;
+          }
+          const nx = ((px - 13.5) / 14) * 0.52 + (poreEdge ? -0.35 : 0);
+          const ny = ((py - 13.5) / 14) * 0.52 + (poreEdge ? -0.35 : 0);
+          const nz = Math.sqrt(Math.max(0.15, 1 - Math.min(0.85, nx * nx + ny * ny)));
+          const ndotl = nx * lx + ny * ly + nz * lz;
+          const lit = Math.max(0, Math.min(1, (ndotl * 0.62 + (inPore ? 0.10 : 0.48)) * intScale));
+          const dRgb = pickDitheredRamp(SPONGE_DRY_RAMP, lit, px, py);
+          const wRgb = pickDitheredRamp(SPONGE_WET_RAMP, lit, px, py);
+          let r = Math.round(dRgb[0] + (wRgb[0] - dRgb[0]) * wetT);
+          let g = Math.round(dRgb[1] + (wRgb[1] - dRgb[1]) * wetT);
+          let b = Math.round(dRgb[2] + (wRgb[2] - dRgb[2]) * wetT);
+          // Glistening water droplets inside pores when soggy!
+          if (wetT > 0.35 && inPore && ((px + py) & 3) === 0) {
+            r = 104; g = 216; b = 248;
+          }
+          data[off] = r; data[off + 1] = g; data[off + 2] = b; data[off + 3] = 255;
+        }
+      }
+      sctx.putImageData(img, 0, 0);
+      return c;
+    });
+
+    ctx.save();
+    ctx.translate(Math.round(x), Math.round(y));
+    ctx.rotate(angle);
+    ctx.drawImage(cached, -14, -14);
+    ctx.restore();
+  }
+
+  const bumperIconSprite = (() => {
+    const { c, ctx } = makeCanvas(34, 34);
+    drawLitBumper(ctx, 17, 17, 13, 0, { lx: -0.5, ly: -0.55, lz: 0.66, intensity: 1.0 });
+    return c;
+  })();
+
+  const cannonIconSprite = (() => {
+    const { c, ctx } = makeCanvas(34, 24);
+    drawLitCannon(ctx, 17, 12, -0.25, 0, { lx: -0.5, ly: -0.55, lz: 0.66, intensity: 1.0 });
+    return c;
+  })();
+
+  const spikesIconSprite = (() => {
+    const { c, ctx } = makeCanvas(28, 28);
+    drawLitSpikes(ctx, 14, 18, -Math.PI * 0.5, { lx: -0.5, ly: -0.55, lz: 0.66, intensity: 1.0 });
+    return c;
+  })();
+
+  const spongeIconSprite = (() => {
+    const { c, ctx } = makeCanvas(28, 28);
+    drawLitSponge(ctx, 14, 14, 0, 0, { lx: -0.5, ly: -0.55, lz: 0.66, intensity: 1.0 });
+    return c;
+  })();
+
+  // =========================================================================
   // 6. OVERHEAD HANGING WORKSHOP LAMP (34x18, ON & OFF)
   // =========================================================================
   const LAMP_PAL_ON = {
@@ -2496,13 +2900,27 @@ window.Sprites = (() => {
         ctx.drawImage(fanIconSprite, 0, 0, 24, 28, 1, 0, 22, 24);
       } else if (icon === "portal") {
         // Paired Orange & Cyan glowing pixel portals side-by-side!
-        drawLitPortal(ctx, 7, 12, 0, "orange", 0.4);
         ctx.save();
         ctx.scale(0.55, 0.55);
         ctx.clearRect(0, 0, 44, 44);
         drawLitPortal(ctx, 13, 22, 0, "orange", 0.3);
         drawLitPortal(ctx, 31, 22, Math.PI, "cyan", 0.3);
         ctx.restore();
+      } else if (icon === "conveyor") {
+        drawLitConveyor(ctx, 12, 12, 22, 10, 0, false, { intensity: 1.0 }, 0.1);
+      } else if (icon === "spinner") {
+        ctx.save();
+        ctx.scale(0.42, 0.42);
+        drawLitSpinner(ctx, 28, 28, 52, 10, -0.55, false, { intensity: 1.0 });
+        ctx.restore();
+      } else if (icon === "bumper") {
+        ctx.drawImage(bumperIconSprite, 0, 0, 34, 34, 1, 1, 22, 22);
+      } else if (icon === "cannon") {
+        ctx.drawImage(cannonIconSprite, 0, 0, 34, 24, 0, 3, 24, 18);
+      } else if (icon === "spikes") {
+        ctx.drawImage(spikesIconSprite, 0, 0, 28, 28, 0, 0, 24, 24);
+      } else if (icon === "sponge") {
+        ctx.drawImage(spongeIconSprite, 0, 0, 28, 28, 2, 2, 20, 20);
       } else if (icon === "freeze") {
         // Crisp 24x24 pixel-art frosty ice snowflake crystal!
         const flake = [
@@ -2631,6 +3049,13 @@ window.Sprites = (() => {
     drawLitRagdollPart,
     drawLitFan,
     drawLitPortal,
+    drawLitConveyor,
+    drawLitSpinner,
+    drawLitBumper,
+    drawLitCannon,
+    drawLitCannonball,
+    drawLitSpikes,
+    drawLitSponge,
     drawDitheredBall,
     lampOnSprite,
     lampOffSprite,

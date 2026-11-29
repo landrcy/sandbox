@@ -126,6 +126,13 @@ window.Physics = (() => {
       fuseTimer: opts.fuseTimer || 0,
       magBoostTimer: 0,
       fanTurboTimer: 0,
+      turboTimer: 0,
+      bumperTimer: 0,
+      cannonCooldown: 0,
+      cannonRecoil: 0,
+      cannonIgnore: 0,
+      spinDir: opts.spinDir !== undefined ? opts.spinDir : 1,
+      waterStored: opts.waterStored || 0,
       frozenTimer: 0,
       portalCooldown: 0,
       portalColor: opts.portalColor || null,
@@ -418,6 +425,8 @@ window.Physics = (() => {
       onIceMelt: null,       // Callback (x, y) -> drips real water into Eulerian water grid!
       onFanBlow: null,       // Callback (fan, dirX, dirY, len, turbo, dt) for water/fire/streaks!
       onPortalTeleport: null,// Callback (ex1, ey1, ex2, ey2, exitColor) for sparks & SFX!
+      onCannonFire: null,    // Callback (mx, my, dirX, dirY) for cannon muzzle fire & smoke!
+      onSpongeSquirt: null,  // Callback (x, y, amount) -> squirts stored water back into liquid grid!
       isWaterAt: null,       // Callback (x, y) -> boolean (water blocks fire!)
       onSteam: null,         // Callback (x, y) -> emit steam puff!
       magnetLinks: [],       // Active magnet->metal pull lines for rendering
@@ -610,6 +619,105 @@ window.Physics = (() => {
       if (!b || b.dead || b.type === "portal") return;
       extinguishBody(b);
       b.frozenTimer = Math.max(b.frozenTimer || 0, dur);
+    }
+
+    function squeezeSponge(sponge, frac = 0.6) {
+      if (!sponge || sponge.dead || sponge.type !== "sponge") return 0;
+      const stored = sponge.waterStored || 0;
+      if (stored < 0.35) return 0;
+      const release = stored * Math.max(0.1, Math.min(1.0, frac));
+      sponge.waterStored = Math.max(0, stored - release);
+      const newMass = 1.2 + sponge.waterStored * 0.09;
+      sponge.mass = newMass;
+      if (!sponge.pinned && !sponge.isStatic) sponge.invMass = 1 / newMass;
+      if (world.onSpongeSquirt) world.onSpongeSquirt(sponge.x, sponge.y, release);
+      Sfx.play("bounce", Math.min(0.42, 0.16 + release * 0.03), 0.82 + Math.random() * 0.18);
+      return release;
+    }
+
+    function fireCannon(cannon, payloadBody = null) {
+      if (!cannon || cannon.dead || cannon.type !== "cannon" || cannon.cannonCooldown > 0) return null;
+      cannon.cannonCooldown = 0.44;
+      cannon.cannonRecoil = 1.0;
+      const dirX = Math.cos(cannon.angle);
+      const dirY = Math.sin(cannon.angle);
+      const muzzleX = Math.max(12, Math.min(world.width - 12, cannon.x + dirX * 22));
+      const muzzleY = Math.max(12, Math.min(world.floorY - 8, cannon.y + dirY * 22));
+
+      let launched = null;
+      if (payloadBody && !payloadBody.dead) {
+        launched = payloadBody;
+        const spd = 640;
+        if (payloadBody.ragdollId) {
+          const rid = payloadBody.ragdollId;
+          const pivX = payloadBody.x, pivY = payloadBody.y;
+          for (const part of world.bodies) {
+            if (part.ragdollId !== rid || part.dead) continue;
+            part.x = Math.max(10, Math.min(world.width - 10, muzzleX + (part.x - pivX)));
+            part.y = Math.max(10, Math.min(world.floorY - 8, muzzleY + (part.y - pivY)));
+            part.vx = dirX * spd;
+            part.vy = dirY * spd;
+            part.preVx = part.vx;
+            part.preVy = part.vy;
+            part.cannonIgnore = 0.45;
+            wakeBody(part);
+          }
+        } else {
+          payloadBody.x = muzzleX;
+          payloadBody.y = muzzleY;
+          payloadBody.vx = dirX * spd;
+          payloadBody.vy = dirY * spd;
+          payloadBody.preVx = payloadBody.vx;
+          payloadBody.preVy = payloadBody.vy;
+          payloadBody.cannonIgnore = 0.45;
+          wakeBody(payloadBody);
+        }
+      } else {
+        launched = addBody({
+          type: "cannonball",
+          shape: "circle",
+          x: muzzleX,
+          y: muzzleY,
+          r: 7.5,
+          mass: 3.4,
+          restitution: 0.24,
+          friction: 0.55,
+          vx: dirX * 680,
+          vy: dirY * 680,
+        });
+        launched.cannonIgnore = 0.45;
+      }
+
+      // Unpinned cannons recoil dramatically backward!
+      if (!cannon.pinned && cannon.invMass > 0) {
+        wakeBody(cannon);
+        cannon.vx -= dirX * 185;
+        cannon.vy -= dirY * 185;
+        cannon.omega += (Math.random() - 0.5) * 4;
+      }
+
+      world.shakeTimer = Math.max(world.shakeTimer, 0.14);
+      world.shakeIntensity = Math.max(world.shakeIntensity, 3.8);
+      for (let k = 0; k < 10; k++) {
+        const spread = (Math.random() - 0.5) * 0.7;
+        const a = cannon.angle + spread;
+        const spd = 95 + Math.random() * 145;
+        world.particles.push({
+          kind: "fire_spark",
+          x: muzzleX,
+          y: muzzleY,
+          vx: Math.cos(a) * spd,
+          vy: Math.sin(a) * spd - 15,
+          life: 0.18 + Math.random() * 0.22,
+          maxLife: 0.40,
+          size: Math.random() < 0.4 ? 2 : 1,
+        });
+      }
+      if (world.onCannonFire) world.onCannonFire(muzzleX, muzzleY, dirX, dirY);
+      Sfx.play("fire_rumble", 0.75, 0.72 + Math.random() * 0.10);
+      Sfx.play("wood", 0.58, 0.52 + Math.random() * 0.08);
+      Sfx.play("iron", 0.45, 0.65 + Math.random() * 0.10);
+      return launched;
     }
 
     // Ignite ONE exact pixel on a wooden crate from a world coordinate (blocked by water & wet wood!)
@@ -1649,6 +1757,10 @@ window.Physics = (() => {
           popBalloon(b);
         } else if (b.type === "slime") {
           splitSlime(b);
+        } else if (b.type === "sponge") {
+          squeezeSponge(b, 0.85);
+        } else if (b.type === "cannon") {
+          fireCannon(b, null);
         } else if (b.type === "pot" || b.type === "firepot") {
           damagePot(b, 380 * falloff + 140, 420 * falloff, nx, ny, false);
         } else if (b.type === "glass") {
@@ -1720,6 +1832,11 @@ window.Physics = (() => {
           continue;
         } else if (b.type === "ice") {
           meltIce(b, 85 * dt);
+        } else if (b.type === "cannon") {
+          fireCannon(b, null);
+        } else if (b.type === "sponge" && b.waterStored > 0) {
+          b.waterStored = Math.max(0, b.waterStored - 6 * dt);
+          if (world.onSteam && Math.random() < dt * 16) world.onSteam(b.x + (Math.random() - 0.5) * 12, b.y - 8);
         }
 
         if (b.invMass > 0 && gustSpeed > 25) {
@@ -1859,6 +1976,8 @@ window.Physics = (() => {
 
         if (b.type === "ball") {
           triggerBallSquash(b, 0, -1, 240 * scale);
+        } else if (b.type === "sponge") {
+          squeezeSponge(b, 0.65);
         }
       }
 
@@ -1952,12 +2071,13 @@ window.Physics = (() => {
       const bHitsStatic = a.invMass === 0;
 
       const cushioned = a.type === "slime" || b.type === "slime";
+      const bumperSoft = (a.type === "bumper" || b.type === "bumper") && impactSpeed < 390;
       if (cushioned) {
         const vol = impactVol(impactSpeed, 42, 380, 0.58);
         if (vol > 0.02) Sfx.play("bounce", vol, 0.68 + Math.random() * 0.16);
       }
 
-      if (!cushioned) {
+      if (!cushioned && !bumperSoft) {
         if (a.type === "pot" || a.type === "firepot") damagePot(a, totalImpulse, impactSpeed, -nx, -ny, aHitsStatic);
         if (b.type === "pot" || b.type === "firepot") damagePot(b, totalImpulse, impactSpeed, nx, ny, bHitsStatic);
         if (a.type === "crate") damageCrate(a, totalImpulse, impactSpeed, cx, cy, -nx, -ny, aHitsStatic);
@@ -1973,8 +2093,10 @@ window.Physics = (() => {
         if (a.type === "balloon" && (impactSpeed > 265 || totalImpulse > 180)) popBalloon(a);
         if (b.type === "balloon" && (impactSpeed > 265 || totalImpulse > 180)) popBalloon(b);
       }
+      if (a.type === "sponge" && impactSpeed > 135) squeezeSponge(a, 0.55);
+      if (b.type === "sponge" && impactSpeed > 135) squeezeSponge(b, 0.55);
 
-      const hasIron = a.type === "iron" || b.type === "iron" || a.type === "magnet" || b.type === "magnet";
+      const hasIron = a.type === "iron" || b.type === "iron" || a.type === "magnet" || b.type === "magnet" || a.type === "cannonball" || b.type === "cannonball" || a.type === "spinner" || b.type === "spinner" || a.type === "spikes" || b.type === "spikes";
       const hasRock = a.type === "rock" || b.type === "rock";
       const hasDomino = a.type === "domino" || b.type === "domino";
       const hasWood = a.type === "crate" || b.type === "crate" || a.type === "ramp" || b.type === "ramp" || a.type === "tnt" || b.type === "tnt";
@@ -2012,6 +2134,84 @@ window.Physics = (() => {
           spring.springTimer = 0.22;
           triggerBallSquash(other, upX, upY, 380);
           Sfx.play("spring", Math.min(0.75, 0.35 + impactSpeed / 400), 0.94 + Math.random() * 0.14);
+        }
+      }
+
+      // Motorized Conveyor Belt: smoothly propels resting objects along belt direction!
+      if ((a.type === "conveyor" && !b.isStatic && !b.pinned) || (b.type === "conveyor" && !a.isStatic && !a.pinned)) {
+        const conv = a.type === "conveyor" ? a : b;
+        const other = a.type === "conveyor" ? b : a;
+        const tx = Math.cos(conv.angle);
+        const ty = Math.sin(conv.angle);
+        const targetSpd = conv.turboTimer > 0 ? 310 : 155;
+        const curSpd = other.vx * tx + other.vy * ty;
+        if (curSpd < targetSpd) {
+          wakeBody(other);
+          const boost = Math.min(targetSpd - curSpd, conv.turboTimer > 0 ? 78 : 42);
+          other.vx += tx * boost;
+          other.vy += ty * boost;
+          if (other.shape === "circle") other.omega += (boost / Math.max(6, other.r)) * 0.35;
+        }
+      }
+
+      // Arcade Pinball Bumper: launches touching objects radially outward with gold flash!
+      if ((a.type === "bumper" && !b.isStatic && !b.pinned) || (b.type === "bumper" && !a.isStatic && !a.pinned)) {
+        const bumper = a.type === "bumper" ? a : b;
+        const other = a.type === "bumper" ? b : a;
+        const dx = other.x - bumper.x;
+        const dy = other.y - bumper.y;
+        const dl = Math.hypot(dx, dy) || 1;
+        const rx = dx / dl;
+        const ry = dy / dl;
+        const kick = (other.type === "ball" || other.type === "cannonball" || other.ragdollId) ? 495 : 410;
+        wakeBody(other);
+        other.vx = rx * kick;
+        other.vy = ry * kick;
+        other.preVx = other.vx;
+        other.preVy = other.vy;
+        bumper.bumperTimer = 0.22;
+        triggerBallSquash(other, rx, ry, 420);
+        for (let k = 0; k < 6; k++) {
+          const ang = Math.atan2(ry, rx) + (Math.random() - 0.5) * 1.4;
+          const spd = 75 + Math.random() * 90;
+          world.particles.push({
+            kind: "fire_spark",
+            x: bumper.x + rx * bumper.r,
+            y: bumper.y + ry * bumper.r,
+            vx: Math.cos(ang) * spd,
+            vy: Math.sin(ang) * spd,
+            life: 0.16 + Math.random() * 0.12,
+            maxLife: 0.28,
+            size: 1,
+          });
+        }
+        Sfx.play("spring", 0.58, 1.38 + Math.random() * 0.14);
+        Sfx.play("clink", 0.48, 1.72 + Math.random() * 0.18);
+      }
+
+      // Steel Spike Trap: pops balloons, splits slime, shatters pots/glass/ice, triggers TNT!
+      if ((a.type === "spikes" && !b.isStatic) || (b.type === "spikes" && !a.isStatic)) {
+        const spk = a.type === "spikes" ? a : b;
+        const other = a.type === "spikes" ? b : a;
+        const sNx = Math.cos(spk.angle);
+        const sNy = Math.sin(spk.angle);
+        const relDot = (other.x - spk.x) * sNx + (other.y - spk.y) * sNy;
+        if (relDot > -2) {
+          if (other.type === "balloon") {
+            popBalloon(other);
+          } else if (other.type === "slime") {
+            if (!other.isMini) splitSlime(other);
+          } else if (other.type === "pot" || other.type === "firepot") {
+            if (impactSpeed > 42) damagePot(other, totalImpulse + 240, impactSpeed + 180, sNx, sNy, false);
+          } else if (other.type === "glass") {
+            if (impactSpeed > 42) damageGlass(other, totalImpulse + 240, impactSpeed + 180, sNx, sNy, false);
+          } else if (other.type === "ice") {
+            if (impactSpeed > 52) damageIce(other, totalImpulse + 240, impactSpeed + 180, sNx, sNy, false);
+          } else if (other.type === "tnt" && impactSpeed > 110) {
+            detonateTNT(other);
+          } else if (other.type === "sponge" && impactSpeed > 45) {
+            squeezeSponge(other, 0.55);
+          }
         }
       }
 
@@ -2103,12 +2303,18 @@ window.Physics = (() => {
       if (p.x > right) { p.x = right; if (p.vx > 0) { p.vx = -p.vx * 0.42; p.omega = -p.omega * 0.6; } }
 
       for (const b of world.bodies) {
-        if (b.type !== "ramp") continue;
+        if (b.type !== "ramp" && b.type !== "conveyor") continue;
         const m = collideCircleBox(p, b);
         if (!m) continue;
         const pen = m.contacts[0].pen;
         p.x -= m.nx * pen;
         p.y -= m.ny * pen;
+        if (b.type === "conveyor") {
+          const tx = Math.cos(b.angle), ty = Math.sin(b.angle);
+          p.vx += tx * (b.turboTimer > 0 ? 110 : 58) * 0.25;
+          p.vy += ty * (b.turboTimer > 0 ? 110 : 58) * 0.25;
+          p.settled = false;
+        }
         const vn = p.vx * m.nx + p.vy * m.ny;
         if (vn > 0) {
           const e = vn < 30 ? 0 : 0.34;
@@ -2262,7 +2468,12 @@ window.Physics = (() => {
         for (let i = 0; i < n; i++) {
           const b = bodies[i];
           if (b.dead) continue;
-          if (b.invMass > 0 && !b.sleeping) {
+          if (b.type === "spinner") {
+            // Motorized kinematic spinning rotor: real angular velocity bats & wakes nearby objects!
+            b.omega = (b.spinDir || 1) * (b.turboTimer > 0 ? 5.2 : 2.6);
+            b.angle += b.omega * sdt;
+            wakeNear(b.x, b.y, 44);
+          } else if (b.invMass > 0 && !b.sleeping) {
             b.grounded = false;
             if (b.type === "balloon") {
               // Helium balloon floats playfully upward against gravity with light air damping!
@@ -2309,7 +2520,7 @@ window.Physics = (() => {
         for (let i = 0; i < n; i++) {
           const a = bodies[i];
           if (a.dead || a.isSensor) continue;
-          const aInactive = a.invMass === 0 || a.sleeping;
+          const aInactive = (a.invMass === 0 && a.type !== "spinner") || a.sleeping;
 
           stampCounter++;
           if (stampCounter >= 1000000000) {
@@ -2337,7 +2548,7 @@ window.Physics = (() => {
                 const b = bodies[j];
                 if (b.dead || b.isSensor) continue;
                 if (a.ragdollId && a.ragdollId === b.ragdollId) continue;
-                const bInactive = b.invMass === 0 || b.sleeping;
+                const bInactive = (b.invMass === 0 && b.type !== "spinner") || b.sleeping;
                 if (aInactive && bInactive) continue;
 
                 // Fast AABB rejection before SAT narrowphase
@@ -2609,9 +2820,13 @@ window.Physics = (() => {
           } else if (b.type === "domino") {
             const vol = impactVol(wm.preImpact, 40, 310, 0.52);
             if (vol > 0.02) Sfx.play("wood", vol, 1.40 + Math.random() * 0.18);
-          } else if (b.type === "iron" || b.type === "magnet") {
+          } else if (b.type === "iron" || b.type === "magnet" || b.type === "cannonball" || b.type === "spikes" || b.type === "cannon") {
             const vol = impactVol(wm.preImpact, 45, 320, 0.90);
             if (vol > 0.02) Sfx.play("iron", vol, 0.86 + Math.random() * 0.14);
+          } else if (b.type === "sponge") {
+            if (wm.preImpact > 135) squeezeSponge(b, 0.62);
+            const vol = impactVol(wm.preImpact, 65, 360, 0.24);
+            if (vol > 0.02) Sfx.play("bounce", vol, 0.78 + Math.random() * 0.16);
           } else if (b.type === "crate" || b.type === "spring") {
             if (b.type === "crate") damageCrate(b, totalJ, wm.preImpact, cx, cy, wm.nx, wm.ny, true);
             if (!b.dead) {
@@ -2648,6 +2863,21 @@ window.Physics = (() => {
         }
         if (b.fanTurboTimer > 0) {
           b.fanTurboTimer = Math.max(0, b.fanTurboTimer - dt);
+        }
+        if (b.turboTimer > 0) {
+          b.turboTimer = Math.max(0, b.turboTimer - dt);
+        }
+        if (b.bumperTimer > 0) {
+          b.bumperTimer = Math.max(0, b.bumperTimer - dt);
+        }
+        if (b.cannonCooldown > 0) {
+          b.cannonCooldown = Math.max(0, b.cannonCooldown - dt);
+        }
+        if (b.cannonRecoil > 0) {
+          b.cannonRecoil = Math.max(0, b.cannonRecoil - dt * 4.5);
+        }
+        if (b.cannonIgnore > 0) {
+          b.cannonIgnore = Math.max(0, b.cannonIgnore - dt);
         }
         if (b.frozenTimer > 0) {
           b.frozenTimer = Math.max(0, b.frozenTimer - dt);
@@ -3006,6 +3236,26 @@ window.Physics = (() => {
         }
       }
 
+      // Launch Cannons: automatically launch ANY object that rolls/drops into the barrel!
+      for (let i = 0; i < world.bodies.length; i++) {
+        const cannon = world.bodies[i];
+        if (cannon.dead || cannon.type !== "cannon" || cannon.cannonCooldown > 0) continue;
+        for (let j = 0; j < world.bodies.length; j++) {
+          const other = world.bodies[j];
+          if (other === cannon || other.dead || other.invMass === 0 || other.pinned || other.isSensor) continue;
+          if (other.type === "cannonball" || (other.cannonIgnore || 0) > 0) continue;
+          if (dragState && dragState.body === other) continue;
+          const dx = other.x - cannon.x;
+          const dy = other.y - cannon.y;
+          const otherR = other.shape === "circle" ? other.r : Math.max(other.w, other.h) * 0.48;
+          const triggerR = otherR + 17;
+          if (dx * dx + dy * dy <= triggerR * triggerR) {
+            fireCannon(cannon, other);
+            break;
+          }
+        }
+      }
+
       if (world.bodies.some((b) => b.dead)) {
         world.bodies = world.bodies.filter((b) => !b.dead);
         world.joints = world.joints.filter((j) => !j.a.dead && !j.b.dead);
@@ -3176,6 +3426,16 @@ window.Physics = (() => {
       } else if (b.type === "fan") {
         b.fanTurboTimer = Math.max(b.fanTurboTimer || 0, 4.0);
         Sfx.play("iron", 0.50, 1.72 + Math.random() * 0.2);
+      } else if (b.type === "conveyor" || b.type === "spinner") {
+        b.turboTimer = Math.max(b.turboTimer || 0, 4.0);
+        Sfx.play("iron", 0.50, 1.65 + Math.random() * 0.2);
+      } else if (b.type === "cannon") {
+        fireCannon(b, null);
+      } else if (b.type === "bumper") {
+        b.bumperTimer = 0.28;
+        Sfx.play("spring", 0.55, 1.45);
+      } else if (b.type === "sponge") {
+        squeezeSponge(b, 0.72);
       } else if (b.type === "glass") {
         damageGlass(b, 320 + 140 * power, 320, dirX, dirY, false);
       } else if (b.type === "ice") {
@@ -3215,6 +3475,8 @@ window.Physics = (() => {
     world.splitSlime = splitSlime;
     world.extinguishBody = extinguishBody;
     world.freezeBody = freezeBody;
+    world.fireCannon = fireCannon;
+    world.squeezeSponge = squeezeSponge;
     world.igniteCrateAtWorld = igniteCrateAtWorld;
     world.zapBody = zapBody;
     world.wakeBody = wakeBody;
