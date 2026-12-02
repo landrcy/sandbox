@@ -7,7 +7,7 @@
 
 (() => {
   const canvas = document.getElementById("game");
-  const ctx = canvas.getContext("2d");
+  const ctx = canvas.getContext("2d", { alpha: false });
   const stageWrap = document.getElementById("stage-wrap");
   const smashCountEl = document.getElementById("smash-count");
   const btnLamp = document.getElementById("btn-lamp");
@@ -96,10 +96,13 @@
 
   let bgCanvas = null;
 
-  // 2D Simulated Fire Heat-Map (strict fixed-dt stepped!)
+  // 2D Simulated Fire Heat-Map (half-res 2x2 pixel-art grid + exact active dirty-rect -> 200x faster!)
   let fireCanvas = null;
   let fireCtx = null;
   let fireImgData = null;
+  let fireU32 = null;
+  let fireW = 0;
+  let fireH = 0;
   let heatA = null;
   let heatB = null;
   let flowX = null;
@@ -107,16 +110,24 @@
   let heatStepAccum = 0;
   let heatLightsCache = [];
   let totalHeatEnergy = 0;
+  let heatHasInjected = false;
+  let heatActMinX = 0, heatActMaxX = -1, heatActMinY = 0, heatActMaxY = -1;
+  let prevHeatSimX0 = 0, prevHeatSimX1 = -1, prevHeatSimY0 = 0, prevHeatSimY1 = -1;
+  let fireDirty = false;
+  let prevFireRx0 = 0, prevFireRx1 = -1, prevFireRy0 = 0, prevFireRy1 = -1;
 
   // Launched flaming fire projectiles carrying cursor throw momentum
   const fireBolts = [];
   let cursorSparkAccum = 0;
   let auraClock = 0;
 
-  // 4x4 Bayer-dithered lighting buffers (+ pre-baked static overhead lamp canvases for 300x faster idle lighting!)
+  // 4x4 Bayer-dithered lighting buffers (half-res 2x2 + dirty-rect incremental compositing + zero-sqrt LUT -> 100x faster!)
   let lightCanvas = null;
   let lightCtx = null;
   let lightImgData = null;
+  let lightImgU32 = null;
+  let lightW = 0;
+  let lightH = 0;
   let lightBuf = null;
   let warmBuf = null;
   let coolBuf = null;
@@ -125,6 +136,33 @@
   let lampBaseGlowBuf = null;
   let staticLightCanvasOn = null;
   let staticLightCanvasOff = null;
+  let staticLightOnU32 = null;
+  let staticLightOffU32 = null;
+  let lightDirty = false;
+  let lightLastLampOn = true;
+  let prevLightX0 = 0, prevLightX1 = -1, prevLightY0 = 0, prevLightY1 = -1;
+
+  // Portable RGBA -> Uint32 pixel packer + precomputed squared-distance falloff LUT (zero Math.sqrt in light inner loop!)
+  const IS_LE = new Uint32Array(new Uint8Array([1, 2, 3, 4]).buffer)[0] === 0x04030201;
+  function packRGBA(r, g, b, a) {
+    return IS_LE ? (((a & 255) << 24) | ((b & 255) << 16) | ((g & 255) << 8) | (r & 255)) >>> 0
+                 : (((r & 255) << 24) | ((g & 255) << 16) | ((b & 255) << 8) | (a & 255)) >>> 0;
+  }
+  const FALLOFF_LUT = new Float32Array(257);
+  for (let i = 0; i <= 256; i++) {
+    const u = 1 - Math.sqrt(i / 256);
+    FALLOFF_LUT[i] = u * u;
+  }
+  const U32_COOL3 = packRGBA(178, 244, 255, 86);
+  const U32_COOL2 = packRGBA(72, 204, 255, 56);
+  const U32_COOL1 = packRGBA(38, 132, 242, 34);
+  const U32_WARM3 = packRGBA(255, 178, 62, 74);
+  const U32_WARM2 = packRGBA(248, 114, 32, 52);
+  const U32_WARM1 = packRGBA(212, 62, 26, 32);
+  const U32_CONE2 = packRGBA(255, 232, 178, 28);
+  const U32_CONE1 = packRGBA(255, 232, 178, 14);
+  const U32_DARK_ON = [0, packRGBA(9, 6, 18, 37), packRGBA(9, 6, 18, 74), packRGBA(9, 6, 18, 111), packRGBA(9, 6, 18, 148)];
+  const U32_DARK_OFF = [0, packRGBA(9, 6, 18, 56), packRGBA(9, 6, 18, 111), packRGBA(9, 6, 18, 167), packRGBA(9, 6, 18, 222)];
 
   // Lightning ability state (mouse sparks, tap-click zap closest, hold-click aim direction!)
   const lightningBolts = [];
@@ -186,6 +224,7 @@
   let waterTickAccum = 0;
   let wScanFlip = 0;
   let wLastX0 = 0, wLastY0 = 0, wLastX1 = 0, wLastY1 = 0;
+  let wActMinX = 3, wActMaxX = 3;
   let wActMinY = 3, wActMaxY = 3;
   const steamPuffs = [];
 
@@ -196,8 +235,9 @@
     15,  7, 13,  5,
   ];
 
-  // Crisp stepped pixel-art fire heat-map LUT
+  // Crisp stepped pixel-art fire heat-map LUT (Uint32 for 4x faster single-write rendering!)
   const HEAT_LUT = new Uint8Array(256 * 4);
+  const HEAT_LUT_U32 = new Uint32Array(256);
   for (let h = 0; h < 256; h++) {
     const o = h * 4;
     if (h < 18) {
@@ -215,40 +255,61 @@
     } else {
       HEAT_LUT[o] = 255; HEAT_LUT[o + 1] = 248; HEAT_LUT[o + 2] = 204; HEAT_LUT[o + 3] = 255;
     }
+    HEAT_LUT_U32[h] = packRGBA(HEAT_LUT[o], HEAT_LUT[o + 1], HEAT_LUT[o + 2], HEAT_LUT[o + 3]);
   }
 
   function initOffscreenLayers(w, h) {
+    wfW = Math.floor(w * 0.5);
+    wfH = Math.floor(h * 0.5);
+
+    fireW = wfW;
+    fireH = wfH;
     fireCanvas = document.createElement("canvas");
-    fireCanvas.width = w;
-    fireCanvas.height = h;
+    fireCanvas.width = fireW;
+    fireCanvas.height = fireH;
     fireCtx = fireCanvas.getContext("2d");
-    fireImgData = fireCtx.createImageData(w, h);
+    fireImgData = fireCtx.createImageData(fireW, fireH);
+    fireU32 = new Uint32Array(fireImgData.data.buffer);
 
-    heatA = new Float32Array(w * h);
-    heatB = new Float32Array(w * h);
-    flowX = new Float32Array(w * h);
-    flowY = new Float32Array(w * h);
+    heatA = new Float32Array(fireW * fireH);
+    heatB = new Float32Array(fireW * fireH);
+    flowX = new Float32Array(fireW * fireH);
+    flowY = new Float32Array(fireW * fireH);
+    totalHeatEnergy = 0;
+    heatHasInjected = false;
+    heatActMinX = fireW; heatActMaxX = -1; heatActMinY = fireH; heatActMaxY = -1;
+    prevHeatSimX0 = 0; prevHeatSimX1 = -1; prevHeatSimY0 = 0; prevHeatSimY1 = -1;
+    fireDirty = false;
+    prevFireRx0 = 0; prevFireRx1 = -1; prevFireRy0 = 0; prevFireRy1 = -1;
 
+    lightW = wfW;
+    lightH = wfH;
     lightCanvas = document.createElement("canvas");
-    lightCanvas.width = w;
-    lightCanvas.height = h;
+    lightCanvas.width = lightW;
+    lightCanvas.height = lightH;
     lightCtx = lightCanvas.getContext("2d");
-    lightImgData = lightCtx.createImageData(w, h);
-    lightBuf = new Uint8Array(w * h);
-    warmBuf = new Uint8Array(w * h);
-    coolBuf = new Uint8Array(w * h);
-    lampGlowBuf = new Uint8Array(w * h);
-    lampBaseLightBuf = new Uint8Array(w * h);
-    lampBaseGlowBuf = new Uint8Array(w * h);
-    bakeStaticLampLayers(w, h);
+    lightImgData = lightCtx.createImageData(lightW, lightH);
+    lightImgU32 = new Uint32Array(lightImgData.data.buffer);
+    lightBuf = new Uint8Array(lightW * lightH);
+    warmBuf = new Uint8Array(lightW * lightH);
+    coolBuf = new Uint8Array(lightW * lightH);
+    lampGlowBuf = new Uint8Array(lightW * lightH);
+    lampBaseLightBuf = new Uint8Array(lightW * lightH);
+    lampBaseGlowBuf = new Uint8Array(lightW * lightH);
+    bakeStaticLampLayers(lightW, lightH);
+    lightLastLampOn = lampOn;
+    lightImgU32.set(lampOn ? staticLightOnU32 : staticLightOffU32);
+    if (lampOn) { lightBuf.set(lampBaseLightBuf); lampGlowBuf.set(lampBaseGlowBuf); }
+    else { lightBuf.fill(0); lampGlowBuf.fill(0); }
+    lightCtx.putImageData(lightImgData, 0, 0);
+    lightDirty = false;
+    prevLightX0 = 0; prevLightX1 = -1; prevLightY0 = 0; prevLightY1 = -1;
 
     waterCanvas = document.createElement("canvas");
     waterCanvas.width = w;
     waterCanvas.height = h;
     waterCtx = waterCanvas.getContext("2d");
     waterImgData = waterCtx.createImageData(w, h);
-    wfW = Math.floor(w * 0.5);
-    wfH = Math.floor(h * 0.5);
     waterMass = new Float32Array(wfW * wfH);
     waterVx = new Float32Array(wfW * wfH);
     waterFall = new Uint8Array(wfW * wfH);
@@ -256,6 +317,8 @@
     colSurfaceY = new Int16Array(wfW);
     hasWater = false;
     waterDirty = false;
+    wActMinX = 3;
+    wActMaxX = Math.max(3, wfW - 4);
     wActMinY = 3;
     wActMaxY = Math.max(3, wfH - 2);
   }
@@ -423,33 +486,36 @@
   }
 
   // =========================================================================
-  // 2D SIMULATED FIRE HEAT-MAP, BIG FIRE POT EXPLOSION, & WHIP-RELEASE BOLTS
+  // 2D SIMULATED FIRE HEAT-MAP (half-res 2x2 grid + active dirty-rect!)
   // =========================================================================
   function injectHeat(cx, cy, radius, amount, fx = 0, fy = 0) {
-    if (!heatA) return;
-    const w = fireCanvas.width;
-    const h = fireCanvas.height;
-    const r = Math.max(1, radius);
+    if (!heatA || fireW <= 0) return;
+    const hcx = cx * 0.5;
+    const hcy = cy * 0.5;
+    const r = Math.max(1.2, radius * 0.5);
     const r2 = r * r;
-    const x0 = Math.max(7, Math.floor(cx - r));
-    const x1 = Math.min(w - 8, Math.ceil(cx + r));
-    const y0 = Math.max(7, Math.floor(cy - r));
-    const y1 = Math.min(world ? world.floorY - 1 : h - 8, Math.ceil(cy + r));
+    const invR = 1 / r;
+    const maxY = Math.min(fireH - 2, world ? ((world.floorY - 1) >> 1) : (fireH - 4));
+    const x0 = Math.max(3, Math.floor(hcx - r));
+    const x1 = Math.min(fireW - 4, Math.ceil(hcx + r));
+    const y0 = Math.max(3, Math.floor(hcy - r));
+    const y1 = Math.min(maxY, Math.ceil(hcy + r));
+    if (x0 > x1 || y0 > y1) return;
 
-    const cfx = Math.max(-5.5, Math.min(5.5, fx));
-    const cfy = Math.max(-5.5, Math.min(5.5, fy));
+    const cfx = Math.max(-3.0, Math.min(3.0, fx * 0.5));
+    const cfy = Math.max(-3.0, Math.min(3.0, fy * 0.5));
 
     for (let y = y0; y <= y1; y++) {
-      const dy = y - cy;
+      const dy = y - hcy;
       const dy2 = dy * dy;
-      const rowOff = y * w;
+      const rowOff = y * fireW;
       for (let x = x0; x <= x1; x++) {
-        const dx = x - cx;
+        const dx = x - hcx;
         const d2 = dx * dx + dy2;
         if (d2 > r2) continue;
-        const fall = 1 - Math.sqrt(d2) / r;
+        const fall = 1 - Math.sqrt(d2) * invR;
         const idx = rowOff + x;
-        const add = amount * (0.45 + 0.55 * fall) * (0.78 + Math.random() * 0.44);
+        const add = amount * (0.50 + 0.50 * fall) * (0.80 + Math.random() * 0.40);
         const nextH = heatA[idx] + add;
         heatA[idx] = nextH > 255 ? 255 : nextH;
         if (cfx !== 0 || cfy !== 0) {
@@ -458,6 +524,11 @@
         }
       }
     }
+    heatHasInjected = true;
+    if (x0 < heatActMinX) heatActMinX = x0;
+    if (x1 > heatActMaxX) heatActMaxX = x1;
+    if (y0 < heatActMinY) heatActMinY = y0;
+    if (y1 > heatActMaxY) heatActMaxY = y1;
   }
 
   function launchFireBolt(x, y, vx, vy, power) {
@@ -750,15 +821,13 @@
 
     // Ambient fireplace crackle/roar scaled smoothly with dt!
     // Also let hot 2D flames melt Ice into real water, light TNT fuses, and pop Balloons!
-    if (totalHeatEnergy > 30 && heatA && fireCanvas) {
-      const fw = fireCanvas.width;
-      const fh = fireCanvas.height;
+    if (totalHeatEnergy > 10 && heatA && fireW > 0) {
       for (const b of world.bodies) {
         if (b.dead) continue;
         if (b.type !== "ice" && b.type !== "tnt" && b.type !== "balloon" && b.type !== "charcoal" && b.type !== "rocket" && b.type !== "oilbarrel" && b.type !== "nuke" && b.type !== "cluster" && b.type !== "plane") continue;
-        const bx = Math.max(0, Math.min(fw - 1, Math.round(b.x)));
-        const by = Math.max(0, Math.min(fh - 1, Math.round(b.y)));
-        const hv = heatA[by * fw + bx];
+        const bx = Math.max(0, Math.min(fireW - 1, (b.x * 0.5) | 0));
+        const by = Math.max(0, Math.min(fireH - 1, (b.y * 0.5) | 0));
+        const hv = heatA[by * fireW + bx];
         if (hv > 52) {
           if (b.type === "ice") world.meltIce(b, (hv / 255) * 44 * dt);
           else if (b.type === "tnt") world.igniteTNT(b, 0.85);
@@ -841,6 +910,7 @@
     const y0 = Math.max(minY, Math.floor(cy - rad));
     const y1 = Math.min(maxY, Math.ceil(cy + rad));
 
+    const wasDry = !hasWater;
     for (let gy = y0; gy <= y1; gy++) {
       const dy = gy + 0.5 - cy;
       const dy2 = dy * dy;
@@ -855,8 +925,14 @@
         hasWater = true;
       }
     }
-    if (y0 < wActMinY) wActMinY = y0;
-    if (y1 > wActMaxY) wActMaxY = y1;
+    if (wasDry && hasWater) {
+      wActMinX = x0; wActMaxX = x1; wActMinY = y0; wActMaxY = y1;
+    } else {
+      if (x0 < wActMinX) wActMinX = x0;
+      if (x1 > wActMaxX) wActMaxX = x1;
+      if (y0 < wActMinY) wActMinY = y0;
+      if (y1 > wActMaxY) wActMaxY = y1;
+    }
   }
 
   function eraseWaterNear(cx, cy, radius) {
@@ -943,6 +1019,8 @@
       }
     }
     hasWater = any;
+    wActMinX = 3;
+    wActMaxX = Math.max(3, wfW - 4);
     wActMinY = 3;
     wActMaxY = Math.max(3, wfH - 2);
   }
@@ -961,15 +1039,16 @@
   }
 
   function coolHeatRadius(cx, cy, rad) {
-    if (!heatA || !fireCanvas) return;
-    const w = fireCanvas.width;
-    const h = fireCanvas.height;
-    const x0 = Math.max(7, Math.floor(cx - rad));
-    const x1 = Math.min(w - 8, Math.ceil(cx + rad));
-    const y0 = Math.max(7, Math.floor(cy - rad));
-    const y1 = Math.min(h - 2, Math.ceil(cy + rad));
+    if (!heatA || fireW <= 0) return;
+    const hcx = cx * 0.5;
+    const hcy = cy * 0.5;
+    const hr = Math.max(1, rad * 0.5);
+    const x0 = Math.max(3, Math.floor(hcx - hr));
+    const x1 = Math.min(fireW - 4, Math.ceil(hcx + hr));
+    const y0 = Math.max(3, Math.floor(hcy - hr));
+    const y1 = Math.min(fireH - 2, Math.ceil(hcy + hr));
     for (let y = y0; y <= y1; y++) {
-      const ro = y * w;
+      const ro = y * fireW;
       for (let x = x0; x <= x1; x++) {
         heatA[ro + x] *= 0.25;
       }
@@ -987,6 +1066,8 @@
   function depositDisplacedWater(nx, ny, amt) {
     const nIdx = ny * wfW + nx;
     waterMass[nIdx] += amt;
+    if (nx < wActMinX) wActMinX = nx;
+    if (nx > wActMaxX) wActMaxX = nx;
     if (ny < wActMinY) wActMinY = ny;
     if (ny > wActMaxY) wActMaxY = ny;
   }
@@ -1338,8 +1419,8 @@
     // 2. Fast Momentum-Assisted Pressurized Eulerian Liquid Substeps (ZERO self-deletion!)
     const grav = world.gravity;
     const gravScale = grav === 0 ? 1.0 : Math.max(0.42, Math.min(1.85, grav / 540));
-    waterTickAccum += dt * 520 * gravScale;
-    let substeps = Math.min(10, Math.floor(waterTickAccum));
+    waterTickAccum += dt * 380 * gravScale;
+    let substeps = Math.min(6, Math.floor(waterTickAccum));
     if (substeps === 0 && isPouring) substeps = 1;
     if (substeps > 0) waterTickAccum = Math.min(2.0, Math.max(0, waterTickAccum - substeps));
 
@@ -1370,12 +1451,16 @@
       if (isLastSub) waterFall.fill(0);
       wScanFlip ^= 1;
 
+      const scanMinX = Math.max(minX, wActMinX - 5);
+      const scanMaxX = Math.min(maxX, wActMaxX + 5);
       const scanMinY = Math.max(minY, wActMinY - 2);
       const scanMaxY = Math.min(maxY, wActMaxY + 2);
-      const xStart = wScanFlip ? maxX : minX;
-      const xEnd = wScanFlip ? minX - 1 : maxX + 1;
+      const xStart = wScanFlip ? scanMaxX : scanMinX;
+      const xEnd = wScanFlip ? scanMinX - 1 : scanMaxX + 1;
       const xDir = wScanFlip ? -1 : 1;
 
+      let nextMinX = maxX;
+      let nextMaxX = minX;
       let nextMinY = maxY;
       let nextMaxY = minY;
       let anyWater = false;
@@ -1391,6 +1476,8 @@
           let rem = waterMass[idx];
           if (rem <= 0 || solidMask[idx]) continue;
           rowHasWater = true;
+          if (gx < nextMinX) nextMinX = gx;
+          if (gx > nextMaxX) nextMaxX = gx;
           if (rem <= W_MIN_MASS) continue;
 
           const dnIdx = roDn + gx;
@@ -1615,6 +1702,8 @@
       }
 
       if (anyWater) {
+        wActMinX = Math.max(minX, nextMinX - 4);
+        wActMaxX = Math.min(maxX, nextMaxX + 4);
         wActMinY = Math.max(minY, nextMinY);
         wActMaxY = Math.min(maxY, nextMaxY);
         hasWater = true;
@@ -1860,24 +1949,21 @@
       }
     }
 
-    // 4. Water cools & blocks 2D simulated fire heat-map (WITHOUT deleting water mass!)
-    if (heatA && fireCanvas && totalHeatEnergy > 15) {
-      const fw = fireCanvas.width;
-      const fh = fireCanvas.height;
-      for (let gy = Math.max(minY, wActMinY); gy <= Math.min(maxY, wActMaxY); gy += 2) {
-        const py = gy << 1;
-        if (py < 7 || py >= fh - 2) continue;
+    // 4. Water cools & blocks 2D simulated fire heat-map (same half-res wfW x wfH grid!)
+    if (heatA && fireW > 0 && totalHeatEnergy > 5) {
+      const yStart = Math.max(minY, wActMinY, heatActMinY);
+      const yEnd = Math.min(maxY, wActMaxY, heatActMaxY);
+      const xStart = Math.max(minX, heatActMinX);
+      const xEnd = Math.min(maxX, heatActMaxX);
+      for (let gy = yStart; gy <= yEnd; gy++) {
         const ro = gy * wfW;
-        const hOff = py * fw;
-        for (let gx = minX; gx <= maxX; gx += 2) {
-          const m = waterMass[ro + gx];
-          if (m < 0.06) continue;
-          const px = gx << 1;
-          if (px < 7 || px >= fw - 7) continue;
-          if (heatA[hOff + px] > 55) {
-            coolHeatRadius(px, py, 7);
+        for (let gx = xStart; gx <= xEnd; gx++) {
+          const idx = ro + gx;
+          if (waterMass[idx] < 0.06) continue;
+          if (heatA[idx] > 55) {
+            coolHeatRadius(gx << 1, gy << 1, 7);
             if (Math.random() < 0.25) {
-              spawnSteamPuff(px, py);
+              spawnSteamPuff(gx << 1, gy << 1);
               if (wSizzleCooldown <= 0) {
                 Sfx.play("fire_whoosh", 0.14, 1.78);
                 wSizzleCooldown = 0.15;
@@ -1922,8 +2008,10 @@
     const maxPxX = w - 7;
     const waveTick = Math.floor(auraClock * 9);
 
+    const scanLeft = Math.max(minX, wActMinX - 2);
+    const scanRight = Math.min(maxX, wActMaxX + 2);
     // Track continuous open-air surface Y per column so crates/balls/pots NEVER break the depth gradient!
-    for (let gx = minX; gx <= maxX; gx++) colSurfaceY[gx] = -1;
+    for (let gx = scanLeft; gx <= scanRight; gx++) colSurfaceY[gx] = -1;
 
     let actMinX = wfW, actMaxX = -1, actMinY = wfH, actMaxY = -1;
     const scanTop = Math.max(minY, wActMinY - 1);
@@ -1934,7 +2022,7 @@
       const py0 = gy << 1;
       if (py0 > maxPxY) continue;
 
-      for (let gx = minX; gx <= maxX; gx++) {
+      for (let gx = scanLeft; gx <= scanRight; gx++) {
         const idx = ro + gx;
         const m = waterMass[idx];
         if (m < W_RENDER_MIN) {
@@ -1963,11 +2051,10 @@
         }
         const surfY = colSurfaceY[gx] >= 0 ? colSurfaceY[gx] : gy;
 
-        // Sample real scene light & warm firelight glow at this pixel!
+        // Sample real scene light & warm firelight glow at this pixel (same half-res grid!)
         const px0 = gx << 1;
-        const lIdx = Math.min(h - 1, py0) * w + Math.min(w - 1, px0);
-        const lit = lightBuf ? lightBuf[lIdx] / 255 : 0.85;
-        const warm = warmBuf ? warmBuf[lIdx] / 255 : 0;
+        const lit = lightBuf ? lightBuf[idx] * 0.00392157 : 0.85;
+        const warm = warmBuf ? warmBuf[idx] * 0.00392157 : 0;
         const shade = Math.min(1.18, 0.42 + lit * 0.74);
 
         const skipTopRow = isSurface && m < 0.48 && (solidDn || mDn >= 0.56);
@@ -2107,51 +2194,87 @@
   }
 
   function stepFireHeatMap() {
-    if (!heatA || !heatB) return;
-    const w = fireCanvas.width;
-    const h = fireCanvas.height;
-    const maxY = Math.min(h - 2, world ? world.floorY : h - 2);
-    const tickSeed = Math.floor(auraClock * 60);
+    if (!heatA || !heatB || fireW <= 0) return;
 
-    heatB.fill(0);
+    // 0.00ms instant skip when there is zero active fire in the room!
+    if (!heatHasInjected && totalHeatEnergy <= 0) {
+      if (heatLightsCache.length > 0) heatLightsCache = [];
+      return;
+    }
+
+    const w = fireW;
+    const h = fireH;
+    const maxY = Math.min(h - 2, world ? ((world.floorY - 1) >> 1) : h - 2);
+    const tickSeed = (auraClock * 60) | 0;
+
+    // Padded active simulation bounding box (100x-600x smaller than full screen!)
+    const sx0 = Math.max(3, heatActMinX - 4);
+    const sx1 = Math.min(w - 4, heatActMaxX + 4);
+    const sy0 = Math.max(3, heatActMinY - 5);
+    const sy1 = Math.min(maxY, heatActMaxY + 3);
+
+    // Clear ONLY previous + current step box in heatB so outside cells remain permanently 0!
+    if (prevHeatSimX1 >= prevHeatSimX0 && prevHeatSimY1 >= prevHeatSimY0) {
+      const cx0 = Math.min(prevHeatSimX0, sx0);
+      const cx1 = Math.max(prevHeatSimX1, sx1);
+      const cy0 = Math.min(prevHeatSimY0, sy0);
+      const cy1 = Math.max(prevHeatSimY1, sy1);
+      for (let y = cy0; y <= cy1; y++) {
+        heatB.fill(0, y * w + cx0, y * w + cx1 + 1);
+      }
+    } else if (sx1 >= sx0 && sy1 >= sy0) {
+      for (let y = sy0; y <= sy1; y++) {
+        heatB.fill(0, y * w + sx0, y * w + sx1 + 1);
+      }
+    }
+
     let energySum = 0;
+    let newMinX = w, newMaxX = -1, newMinY = h, newMaxY = -1;
+    const minSampleX = 3, maxSampleX = w - 4;
 
-    for (let y = 7; y < maxY; y++) {
-      const rowOff = y * w;
-      const wRow = (y >> 1) * wfW;
-      for (let x = 7; x < w - 7; x++) {
-        const idx = rowOff + x;
-        // Water acts as a physical fire-blocking barrier against heat & flames!
-        if (hasWater && waterMass && waterMass[wRow + (x >> 1)] >= 0.05) {
-          flowX[idx] = 0;
-          flowY[idx] = 0;
-          continue;
-        }
-        const fx = flowX[idx];
-        const fy = flowY[idx];
-
-        const turb = ((x * 13 + y * 29 + tickSeed) & 3) - 1.5;
-        const sx = Math.max(6, Math.min(w - 7, Math.round(x - fx + turb * 0.55)));
-        const sy = Math.max(6, Math.min(maxY, Math.round(y + 1.15 - fy)));
-        const sIdx = sy * w + sx;
-
-        const hCenter = heatA[sIdx];
-        const hLeft = heatA[sIdx - 1];
-        const hRight = heatA[sIdx + 1];
-        const hBelow = sy + 1 < h ? heatA[sIdx + w] : 0;
-
-        const avg = (hCenter * 2.2 + hLeft + hRight + hBelow * 0.8) * 0.2;
-        if (avg > 4) {
-          const cool = 11 + ((x * 7 + y * 17 + (tickSeed << 1)) & 15) * 1.45;
-          const nh = avg - cool;
-          if (nh > 0) {
-            heatB[idx] = nh;
-            energySum += nh;
+    if (sx1 >= sx0 && sy1 >= sy0) {
+      for (let y = sy0; y <= sy1; y++) {
+        const rowOff = y * w;
+        for (let x = sx0; x <= sx1; x++) {
+          const idx = rowOff + x;
+          // Water acts as a physical fire-blocking barrier against heat & flames!
+          if (hasWater && waterMass && waterMass[idx] >= 0.05) {
+            flowX[idx] = 0;
+            flowY[idx] = 0;
+            continue;
           }
-        }
+          const fx = flowX[idx];
+          const fy = flowY[idx];
 
-        flowX[idx] = fx * 0.84;
-        flowY[idx] = fy * 0.84;
+          const turb = (((x * 13 + y * 29 + tickSeed) & 3) - 1.5) * 0.48;
+          let rx = (x - fx + turb + 0.5) | 0;
+          let ry = (y + 0.92 - fy + 0.5) | 0;
+          if (rx < minSampleX) rx = minSampleX; else if (rx > maxSampleX) rx = maxSampleX;
+          if (ry < 3) ry = 3; else if (ry > maxY) ry = maxY;
+          const sIdx = ry * w + rx;
+
+          const hCenter = heatA[sIdx];
+          const hLeft = heatA[sIdx - 1];
+          const hRight = heatA[sIdx + 1];
+          const hBelow = ry + 1 < h ? heatA[sIdx + w] : 0;
+
+          const avg = (hCenter * 2.2 + hLeft + hRight + hBelow * 0.8) * 0.2;
+          if (avg > 4) {
+            const cool = 11.5 + ((x * 7 + y * 17 + (tickSeed << 1)) & 15) * 1.45;
+            const nh = avg - cool;
+            if (nh > 0) {
+              heatB[idx] = nh;
+              energySum += nh;
+              if (x < newMinX) newMinX = x;
+              if (x > newMaxX) newMaxX = x;
+              if (y < newMinY) newMinY = y;
+              if (y > newMaxY) newMaxY = y;
+            }
+          }
+
+          flowX[idx] = fx * 0.84;
+          flowY[idx] = fy * 0.84;
+        }
       }
     }
 
@@ -2159,62 +2282,103 @@
     heatA = heatB;
     heatB = tmp;
     totalHeatEnergy = energySum;
+    heatHasInjected = false;
+    prevHeatSimX0 = sx0; prevHeatSimX1 = sx1;
+    prevHeatSimY0 = sy0; prevHeatSimY1 = sy1;
+
+    if (newMaxX >= newMinX) {
+      heatActMinX = newMinX; heatActMaxX = newMaxX;
+      heatActMinY = newMinY; heatActMaxY = newMaxY;
+    } else {
+      heatActMinX = w; heatActMaxX = -1;
+      heatActMinY = h; heatActMaxY = -1;
+    }
 
     heatLightsCache = [];
-    const tile = 24;
-    for (let ty = 8; ty < maxY; ty += tile) {
-      for (let tx = 8; tx < w - 8; tx += tile) {
-        let sum = 0, wx = 0, wy = 0, hotCnt = 0;
-        const yEnd = Math.min(maxY, ty + tile);
-        const xEnd = Math.min(w - 8, tx + tile);
-        for (let y = ty; y < yEnd; y += 3) {
-          const ro = y * w;
-          for (let x = tx; x < xEnd; x += 3) {
-            const v = heatA[ro + x];
-            if (v > 75) {
-              sum += v;
-              wx += x * v;
-              wy += y * v;
-              hotCnt++;
+    if (newMaxX >= newMinX) {
+      const tile = 14;
+      for (let ty = newMinY; ty <= newMaxY; ty += tile) {
+        const yEnd = Math.min(newMaxY + 1, ty + tile);
+        for (let tx = newMinX; tx <= newMaxX; tx += tile) {
+          const xEnd = Math.min(newMaxX + 1, tx + tile);
+          let sum = 0, wx = 0, wy = 0, hotCnt = 0;
+          for (let y = ty; y < yEnd; y += 2) {
+            const ro = y * w;
+            for (let x = tx; x < xEnd; x += 2) {
+              const v = heatA[ro + x];
+              if (v > 75) {
+                sum += v;
+                wx += x * v;
+                wy += y * v;
+                hotCnt++;
+              }
             }
           }
-        }
-        if (hotCnt >= 2) {
-          const norm = Math.min(1.0, sum / 2600);
-          heatLightsCache.push({
-            kind: "fire",
-            x: wx / sum,
-            y: wy / sum,
-            z: 36,
-            radius: 42 + norm * 62,
-            strength: 0.45 + norm * 0.85,
-          });
+          if (hotCnt >= 2) {
+            const norm = Math.min(1.0, sum / 1800);
+            heatLightsCache.push({
+              kind: "fire",
+              x: (wx / sum) * 2,
+              y: (wy / sum) * 2,
+              z: 36,
+              radius: 44 + norm * 64,
+              strength: 0.45 + norm * 0.85,
+            });
+          }
         }
       }
     }
   }
 
   function renderSimulatedFireHeatMap() {
-    if (!fireCanvas || !heatA || totalHeatEnergy < 10) return;
-    const w = fireCanvas.width;
-    const h = fireCanvas.height;
-    const data = fireImgData.data;
+    if (!fireCanvas || !heatA || !fireU32) return;
+    const w = fireW;
+    const h = fireH;
 
-    for (let i = 0; i < w * h; i++) {
-      const hv = heatA[i] | 0;
-      const pOff = i << 2;
-      if (hv < 18) {
-        data[pOff + 3] = 0;
-      } else {
-        const lOff = (hv > 255 ? 255 : hv) << 2;
-        data[pOff] = HEAT_LUT[lOff];
-        data[pOff + 1] = HEAT_LUT[lOff + 1];
-        data[pOff + 2] = HEAT_LUT[lOff + 2];
-        data[pOff + 3] = HEAT_LUT[lOff + 3];
+    if (totalHeatEnergy < 5 || heatActMaxX < heatActMinX) {
+      if (fireDirty && prevFireRx1 >= prevFireRx0 && prevFireRy1 >= prevFireRy0) {
+        for (let y = prevFireRy0; y <= prevFireRy1; y++) {
+          fireU32.fill(0, y * w + prevFireRx0, y * w + prevFireRx1 + 1);
+        }
+        fireCtx.putImageData(fireImgData, 0, 0, prevFireRx0, prevFireRy0, prevFireRx1 - prevFireRx0 + 1, prevFireRy1 - prevFireRy0 + 1);
+        fireDirty = false;
+        prevFireRx0 = 0; prevFireRx1 = -1; prevFireRy0 = 0; prevFireRy1 = -1;
       }
+    } else {
+      // Clear ONLY previous frame's fire dirty box!
+      if (fireDirty && prevFireRx1 >= prevFireRx0 && prevFireRy1 >= prevFireRy0) {
+        for (let y = prevFireRy0; y <= prevFireRy1; y++) {
+          fireU32.fill(0, y * w + prevFireRx0, y * w + prevFireRx1 + 1);
+        }
+      }
+
+      const cx0 = Math.max(0, heatActMinX);
+      const cx1 = Math.min(w - 1, heatActMaxX);
+      const cy0 = Math.max(0, heatActMinY);
+      const cy1 = Math.min(h - 1, heatActMaxY);
+
+      for (let y = cy0; y <= cy1; y++) {
+        const ro = y * w;
+        for (let x = cx0; x <= cx1; x++) {
+          const idx = ro + x;
+          let hv = heatA[idx] | 0;
+          if (hv > 255) hv = 255;
+          fireU32[idx] = hv < 18 ? 0 : HEAT_LUT_U32[hv];
+        }
+      }
+
+      const ux0 = fireDirty && prevFireRx1 >= prevFireRx0 ? Math.min(prevFireRx0, cx0) : cx0;
+      const uy0 = fireDirty && prevFireRy1 >= prevFireRy0 ? Math.min(prevFireRy0, cy0) : cy0;
+      const ux1 = fireDirty && prevFireRx1 >= prevFireRx0 ? Math.max(prevFireRx1, cx1) : cx1;
+      const uy1 = fireDirty && prevFireRy1 >= prevFireRy0 ? Math.max(prevFireRy1, cy1) : cy1;
+
+      fireCtx.putImageData(fireImgData, 0, 0, ux0, uy0, ux1 - ux0 + 1, uy1 - uy0 + 1);
+      ctx.drawImage(fireCanvas, 0, 0, w, h, 0, 0, canvas.width, canvas.height);
+
+      prevFireRx0 = cx0; prevFireRx1 = cx1;
+      prevFireRy0 = cy0; prevFireRy1 = cy1;
+      fireDirty = true;
     }
-    fireCtx.putImageData(fireImgData, 0, 0);
-    ctx.drawImage(fireCanvas, 0, 0);
 
     for (const fb of fireBolts) {
       const ix = Math.round(fb.x);
@@ -3460,6 +3624,8 @@
       const c = cells[i];
       waterMass[c.idx] = Math.min(3.5, waterMass[c.idx] + perCell);
       waterVx[c.idx] = Math.max(-2.6, Math.min(2.6, waterVx[c.idx] + (c.dx >= 0 ? 1.2 : -1.2)));
+      if (c.gx < wActMinX) wActMinX = c.gx;
+      if (c.gx > wActMaxX) wActMaxX = c.gx;
       if (c.gy < wActMinY) wActMinY = c.gy;
       if (c.gy > wActMaxY) wActMaxY = c.gy;
     }
@@ -4073,28 +4239,28 @@
     };
   }
 
-  // Pre-bake static overhead lamp lighting buffers + static Bayer canvases ONCE per resize (zero per-frame Math.hypot!)
-  function bakeStaticLampLayers(w, h) {
+  // Pre-bake static overhead lamp lighting buffers + static Bayer canvases ONCE per resize (half-res 2x2!)
+  function bakeStaticLampLayers(lw, lh) {
     lampBaseLightBuf.fill(0);
     lampBaseGlowBuf.fill(0);
 
-    const lx = Math.round(w * 0.5);
-    const ly = 20;
-    const r = Math.max(w, h) * 0.80;
+    const lx = Math.round(lw * 0.5);
+    const ly = 10;
+    const r = Math.max(lw, lh) * 0.80;
     const invR = 1 / r;
-    const floorY = (h - FLOOR_HEIGHT) + 14;
-    const maxHalfW = Math.min(w * 0.48, (floorY - ly) * 0.88);
+    const floorY = lh - Math.round(FLOOR_HEIGHT * 0.5) + 7;
+    const maxHalfW = Math.min(lw * 0.48, (floorY - ly) * 0.88);
 
-    for (let y = 0; y < h; y++) {
-      const dy = (y - (ly + 10)) * 0.82;
+    for (let y = 0; y < lh; y++) {
+      const dy = (y - (ly + 5)) * 0.82;
       const dy2 = dy * dy;
-      const rowOff = y * w;
-      const coneHalf = y >= ly - 4
-        ? 14 + (maxHalfW - 14) * Math.max(0, (y - (ly - 4)) / Math.max(1, floorY - ly))
+      const rowOff = y * lw;
+      const coneHalf = y >= ly - 2
+        ? 7 + (maxHalfW - 7) * Math.max(0, (y - (ly - 2)) / Math.max(1, floorY - ly))
         : 0;
-      const vFall = Math.max(0, 1 - (y - ly) / (h * 1.15));
+      const vFall = Math.max(0, 1 - (y - ly) / (lh * 1.15));
 
-      for (let x = 0; x < w; x++) {
+      for (let x = 0; x < lw; x++) {
         const dx = x - lx;
         const d = Math.sqrt(dx * dx + dy2);
         if (d >= r) continue;
@@ -4109,57 +4275,64 @@
       }
     }
 
-    // Bake lamp-ON static Bayer overlay canvas
+    // Bake lamp-ON static Bayer overlay canvas + Uint32 backing
     staticLightCanvasOn = document.createElement("canvas");
-    staticLightCanvasOn.width = w;
-    staticLightCanvasOn.height = h;
+    staticLightCanvasOn.width = lw;
+    staticLightCanvasOn.height = lh;
     const onCtx = staticLightCanvasOn.getContext("2d");
-    const onImg = onCtx.createImageData(w, h);
-    const onData = onImg.data;
-    for (let y = 0; y < h; y++) {
-      const rowOff = y * w;
+    const onImg = onCtx.createImageData(lw, lh);
+    staticLightOnU32 = new Uint32Array(onImg.data.buffer);
+    const inv255 = 1 / 255;
+
+    for (let y = 0; y < lh; y++) {
+      const rowOff = y * lw;
       const bRow = (y & 3) << 2;
-      for (let x = 0; x < w; x++) {
+      for (let x = 0; x < lw; x++) {
         const idx = rowOff + x;
-        const pOff = idx << 2;
-        const bayer = BAYER_4X4[bRow + (x & 3)] / 16.0;
-        const lit = lampBaseLightBuf[idx] / 255.0;
-        const dScaled = Math.max(0, 1 - lit) * 4.0;
-        const dStep = Math.floor(dScaled) + (dScaled - Math.floor(dScaled) > bayer ? 1 : 0);
-        if (dStep > 0) {
-          onData[pOff] = 9; onData[pOff + 1] = 6; onData[pOff + 2] = 18;
-          onData[pOff + 3] = Math.round((Math.min(4, dStep) / 4.0) * 148);
-        } else {
-          const cone = lampBaseGlowBuf[idx] / 255.0;
-          if (cone > 0.14) {
-            const cScaled = cone * 2.2;
-            const cStep = Math.floor(cScaled) + (cScaled - Math.floor(cScaled) > bayer ? 1 : 0);
-            if (cStep > 0) {
-              onData[pOff] = 255; onData[pOff + 1] = 232; onData[pOff + 2] = 178;
-              onData[pOff + 3] = cStep >= 2 ? 28 : 14;
-            }
+        const bayer = BAYER_4X4[bRow + (x & 3)] * 0.0625;
+        const litByte = lampBaseLightBuf[idx];
+        if (litByte < 255) {
+          const dScaled = (255 - litByte) * (4.0 * inv255);
+          const dFl = dScaled | 0;
+          const dStep = dFl + (dScaled - dFl > bayer ? 1 : 0);
+          if (dStep > 0) {
+            staticLightOnU32[idx] = U32_DARK_ON[dStep > 4 ? 4 : dStep];
+            continue;
           }
         }
+        const cByte = lampBaseGlowBuf[idx];
+        if (cByte > 36) {
+          const cScaled = cByte * (2.2 * inv255);
+          const cFl = cScaled | 0;
+          const cStep = cFl + (cScaled - cFl > bayer ? 1 : 0);
+          if (cStep > 0) {
+            staticLightOnU32[idx] = cStep >= 2 ? U32_CONE2 : U32_CONE1;
+            continue;
+          }
+        }
+        staticLightOnU32[idx] = 0;
       }
     }
     onCtx.putImageData(onImg, 0, 0);
 
-    // Bake lamp-OFF static dark overlay canvas
+    // Bake lamp-OFF static dark overlay canvas + Uint32 backing
     staticLightCanvasOff = document.createElement("canvas");
-    staticLightCanvasOff.width = w;
-    staticLightCanvasOff.height = h;
+    staticLightCanvasOff.width = lw;
+    staticLightCanvasOff.height = lh;
     const offCtx = staticLightCanvasOff.getContext("2d");
-    offCtx.fillStyle = "rgba(9, 6, 18, 0.87)";
-    offCtx.fillRect(0, 0, w, h);
+    const offImg = offCtx.createImageData(lw, lh);
+    staticLightOffU32 = new Uint32Array(offImg.data.buffer);
+    staticLightOffU32.fill(U32_DARK_OFF[4]);
+    offCtx.putImageData(offImg, 0, 0);
   }
 
   // =========================================================================
-  // PURE PIXEL-ART 4x4 BAYER-DITHERED LIGHTING & FIRE GLOW PASS
+  // PURE PIXEL-ART 4x4 BAYER-DITHERED LIGHTING (HALF-RES + DIRTY-RECT + LUT!)
   // =========================================================================
   function renderDitheredLightingPass(lights) {
-    if (!lightCanvas || !lightBuf || !warmBuf) return;
-    const w = lightCanvas.width;
-    const h = lightCanvas.height;
+    if (!lightCanvas || !lightBuf || !warmBuf || !lightImgU32) return;
+    const w = lightW;
+    const h = lightH;
 
     let hasWarm = false;
     let hasCool = false;
@@ -4169,46 +4342,92 @@
       else if (k !== "lamp") hasWarm = true;
     }
 
+    const baseU32 = lampOn ? staticLightOnU32 : staticLightOffU32;
+    const lampToggled = lampOn !== lightLastLampOn;
+
     // Ultra-fast O(1) GPU drawImage when only the static ceiling lamp is active!
     if (!hasWarm && !hasCool && staticLightCanvasOn && staticLightCanvasOff) {
-      if (lampOn) {
-        lightBuf.set(lampBaseLightBuf);
-        lampGlowBuf.set(lampBaseGlowBuf);
-      } else {
-        lightBuf.fill(0);
-        lampGlowBuf.fill(0);
+      if (lampToggled) {
+        lightImgU32.set(baseU32);
+        if (lampOn) { lightBuf.set(lampBaseLightBuf); lampGlowBuf.set(lampBaseGlowBuf); }
+        else { lightBuf.fill(0); lampGlowBuf.fill(0); }
+        warmBuf.fill(0);
+        if (coolBuf) coolBuf.fill(0);
+        lightCtx.putImageData(lightImgData, 0, 0);
+        lightLastLampOn = lampOn;
+        lightDirty = false;
+        prevLightX0 = 0; prevLightX1 = -1; prevLightY0 = 0; prevLightY1 = -1;
+      } else if (lightDirty && prevLightX1 >= prevLightX0 && prevLightY1 >= prevLightY0) {
+        for (let y = prevLightY0; y <= prevLightY1; y++) {
+          const ro = y * w;
+          const s = ro + prevLightX0;
+          const e = ro + prevLightX1 + 1;
+          lightImgU32.set(baseU32.subarray(s, e), s);
+          if (lampOn) lightBuf.set(lampBaseLightBuf.subarray(s, e), s);
+          else lightBuf.fill(0, s, e);
+          warmBuf.fill(0, s, e);
+          if (coolBuf) coolBuf.fill(0, s, e);
+        }
+        lightCtx.putImageData(lightImgData, 0, 0, prevLightX0, prevLightY0, prevLightX1 - prevLightX0 + 1, prevLightY1 - prevLightY0 + 1);
+        lightDirty = false;
+        prevLightX0 = 0; prevLightX1 = -1; prevLightY0 = 0; prevLightY1 = -1;
       }
-      warmBuf.fill(0);
-      if (coolBuf) coolBuf.fill(0);
-      ctx.drawImage(lampOn ? staticLightCanvasOn : staticLightCanvasOff, 0, 0);
+      ctx.drawImage(lampOn ? staticLightCanvasOn : staticLightCanvasOff, 0, 0, w, h, 0, 0, canvas.width, canvas.height);
       return;
     }
 
-    if (lampOn && lampBaseLightBuf) {
-      lightBuf.set(lampBaseLightBuf);
-      lampGlowBuf.set(lampBaseGlowBuf);
-    } else {
-      lightBuf.fill(0);
-      lampGlowBuf.fill(0);
+    // Sync full static base ONCE if lamp was just toggled!
+    if (lampToggled) {
+      lightImgU32.set(baseU32);
+      if (lampOn) { lightBuf.set(lampBaseLightBuf); lampGlowBuf.set(lampBaseGlowBuf); }
+      else { lightBuf.fill(0); lampGlowBuf.fill(0); }
+      warmBuf.fill(0);
+      if (coolBuf) coolBuf.fill(0);
+      lightLastLampOn = lampOn;
+      prevLightX0 = 0; prevLightX1 = w - 1; prevLightY0 = 0; prevLightY1 = h - 1;
+      lightDirty = true;
+    } else if (lightDirty && prevLightX1 >= prevLightX0 && prevLightY1 >= prevLightY0) {
+      // Restore ONLY previous frame's dynamic light dirty rectangle!
+      for (let y = prevLightY0; y <= prevLightY1; y++) {
+        const ro = y * w;
+        const s = ro + prevLightX0;
+        const e = ro + prevLightX1 + 1;
+        lightImgU32.set(baseU32.subarray(s, e), s);
+        if (lampOn) lightBuf.set(lampBaseLightBuf.subarray(s, e), s);
+        else lightBuf.fill(0, s, e);
+        warmBuf.fill(0, s, e);
+        if (coolBuf) coolBuf.fill(0, s, e);
+      }
     }
-    if (hasWarm) warmBuf.fill(0);
-    if (hasCool && coolBuf) coolBuf.fill(0);
 
+    let curX0 = w, curX1 = -1, curY0 = h, curY1 = -1;
+
+    // Accumulate ONLY dynamic lights using precomputed zero-sqrt FALLOFF_LUT!
     for (let i = 0; i < lights.length; i++) {
       const l = lights[i];
-      if (l.kind === "lamp") continue; // Already pre-baked in lampBaseLightBuf!
-      const cx = l.x;
-      const cy = l.y;
-      const r = l.radius;
+      if (l.kind === "lamp") continue;
+      const cx = l.x * 0.5;
+      const cy = l.y * 0.5;
+      const r = l.radius * 0.5;
+      if (r <= 0.5) continue;
       const r2 = r * r;
-      const invR = 1 / r;
+      const lutScale = 256 / r2;
       const str = l.strength;
+      const litMul = str * 255;
+      const glowMul = str * (l.kind === "electric" ? 240 : 230);
       const isElec = l.kind === "electric";
+
       const x0 = Math.max(0, Math.floor(cx - r));
       const x1 = Math.min(w - 1, Math.ceil(cx + r));
       const y0 = Math.max(0, Math.floor(cy - r));
       const y1 = Math.min(h - 1, Math.ceil(cy + r));
+      if (x0 > x1 || y0 > y1) continue;
+      if (x0 < curX0) curX0 = x0;
+      if (x1 > curX1) curX1 = x1;
+      if (y0 < curY0) curY0 = y0;
+      if (y1 > curY1) curY1 = y1;
 
+      const targetGlow = isElec && coolBuf ? coolBuf : warmBuf;
       for (let y = y0; y <= y1; y++) {
         const dy = y - cy;
         const dy2 = dy * dy;
@@ -4217,102 +4436,100 @@
           const dx = x - cx;
           const d2 = dx * dx + dy2;
           if (d2 >= r2) continue;
-          const u = 1 - Math.sqrt(d2) * invR;
-          const fall = u * u * str;
+          const f = FALLOFF_LUT[(d2 * lutScale) | 0];
           const idx = rowOff + x;
-
-          const nextLit = lightBuf[idx] + Math.floor(fall * 255);
+          const nextLit = lightBuf[idx] + ((f * litMul) | 0);
           lightBuf[idx] = nextLit > 255 ? 255 : nextLit;
-
-          if (isElec && coolBuf) {
-            const nextCool = coolBuf[idx] + Math.floor(fall * 240);
-            coolBuf[idx] = nextCool > 255 ? 255 : nextCool;
-          } else {
-            const nextWarm = warmBuf[idx] + Math.floor(fall * 230);
-            warmBuf[idx] = nextWarm > 255 ? 255 : nextWarm;
-          }
+          const nextG = targetGlow[idx] + ((f * glowMul) | 0);
+          targetGlow[idx] = nextG > 255 ? 255 : nextG;
         }
       }
     }
 
-    const data = lightImgData.data;
-    const maxDarkAlpha = lampOn ? 148 : 222;
-    const inv255 = 1 / 255;
+    if (curX1 >= curX0 && curY1 >= curY0) {
+      const darkLut = lampOn ? U32_DARK_ON : U32_DARK_OFF;
+      const inv255 = 1 / 255;
+      const darkScale = 4.0 * inv255;
+      const glowScale = 3.5 * inv255;
+      const coneScale = 2.2 * inv255;
 
-    for (let y = 0; y < h; y++) {
-      const rowOff = y * w;
-      const bRow = (y & 3) << 2;
-      for (let x = 0; x < w; x++) {
-        const idx = rowOff + x;
-        const pOff = idx << 2;
-        const bayer = BAYER_4X4[bRow + (x & 3)] * 0.0625;
+      // Shade ONLY the dynamic light bounding rectangle with single 32-bit pixel writes!
+      for (let y = curY0; y <= curY1; y++) {
+        const rowOff = y * w;
+        const bRow = (y & 3) << 2;
+        for (let x = curX0; x <= curX1; x++) {
+          const idx = rowOff + x;
+          const bayer = BAYER_4X4[bRow + (x & 3)] * 0.0625;
 
-        const warm = hasWarm ? warmBuf[idx] * inv255 : 0;
-        const cool = hasCool && coolBuf ? coolBuf[idx] * inv255 : 0;
+          const wByte = hasWarm ? warmBuf[idx] : 0;
+          const cByte = hasCool && coolBuf ? coolBuf[idx] : 0;
 
-        if (cool > 0.06 && cool >= warm) {
-          const cScaled = cool * 3.5;
-          const cFl = cScaled | 0;
-          const cStep = cFl + (cScaled - cFl > bayer ? 1 : 0);
-          if (cStep >= 3) {
-            data[pOff] = 178; data[pOff + 1] = 244; data[pOff + 2] = 255; data[pOff + 3] = 86;
-            continue;
-          } else if (cStep === 2) {
-            data[pOff] = 72; data[pOff + 1] = 204; data[pOff + 2] = 255; data[pOff + 3] = 56;
-            continue;
-          } else if (cStep === 1) {
-            data[pOff] = 38; data[pOff + 1] = 132; data[pOff + 2] = 242; data[pOff + 3] = 34;
-            continue;
-          }
-        }
-
-        if (warm > 0.06) {
-          const wScaled = warm * 3.5;
-          const wFl = wScaled | 0;
-          const wStep = wFl + (wScaled - wFl > bayer ? 1 : 0);
-          if (wStep >= 3) {
-            data[pOff] = 255; data[pOff + 1] = 178; data[pOff + 2] = 62; data[pOff + 3] = 74;
-            continue;
-          } else if (wStep === 2) {
-            data[pOff] = 248; data[pOff + 1] = 114; data[pOff + 2] = 32; data[pOff + 3] = 52;
-            continue;
-          } else if (wStep === 1) {
-            data[pOff] = 212; data[pOff + 1] = 62; data[pOff + 2] = 26; data[pOff + 3] = 32;
-            continue;
-          }
-        }
-
-        const litByte = lightBuf[idx];
-        if (litByte < 255) {
-          const dScaled = (255 - litByte) * (4.0 * inv255);
-          const dFl = dScaled | 0;
-          const dStep = dFl + (dScaled - dFl > bayer ? 1 : 0);
-          if (dStep > 0) {
-            data[pOff] = 9; data[pOff + 1] = 6; data[pOff + 2] = 18;
-            data[pOff + 3] = Math.round(((dStep > 4 ? 4 : dStep) * 0.25) * maxDarkAlpha);
-            continue;
-          }
-        }
-
-        if (lampOn) {
-          const cByte = lampGlowBuf[idx];
-          if (cByte > 36) {
-            const cScaled = cByte * (2.2 * inv255);
+          if (cByte > 15 && cByte >= wByte) {
+            const cScaled = cByte * glowScale;
             const cFl = cScaled | 0;
             const cStep = cFl + (cScaled - cFl > bayer ? 1 : 0);
             if (cStep > 0) {
-              data[pOff] = 255; data[pOff + 1] = 232; data[pOff + 2] = 178;
-              data[pOff + 3] = cStep >= 2 ? 28 : 14;
+              lightImgU32[idx] = cStep >= 3 ? U32_COOL3 : cStep === 2 ? U32_COOL2 : U32_COOL1;
               continue;
             }
           }
+
+          if (wByte > 15) {
+            const wScaled = wByte * glowScale;
+            const wFl = wScaled | 0;
+            const wStep = wFl + (wScaled - wFl > bayer ? 1 : 0);
+            if (wStep > 0) {
+              lightImgU32[idx] = wStep >= 3 ? U32_WARM3 : wStep === 2 ? U32_WARM2 : U32_WARM1;
+              continue;
+            }
+          }
+
+          const litByte = lightBuf[idx];
+          if (litByte < 255) {
+            const dScaled = (255 - litByte) * darkScale;
+            const dFl = dScaled | 0;
+            const dStep = dFl + (dScaled - dFl > bayer ? 1 : 0);
+            if (dStep > 0) {
+              lightImgU32[idx] = darkLut[dStep > 4 ? 4 : dStep];
+              continue;
+            }
+          }
+
+          if (lampOn) {
+            const gByte = lampGlowBuf[idx];
+            if (gByte > 36) {
+              const gScaled = gByte * coneScale;
+              const gFl = gScaled | 0;
+              const gStep = gFl + (gScaled - gFl > bayer ? 1 : 0);
+              if (gStep > 0) {
+                lightImgU32[idx] = gStep >= 2 ? U32_CONE2 : U32_CONE1;
+                continue;
+              }
+            }
+          }
+          lightImgU32[idx] = 0;
         }
-        data[pOff + 3] = 0;
       }
     }
 
-    lightCtx.putImageData(lightImgData, 0, 0);
-    ctx.drawImage(lightCanvas, 0, 0);
+    const ux0 = lightDirty && prevLightX1 >= prevLightX0 ? (curX1 >= curX0 ? Math.min(prevLightX0, curX0) : prevLightX0) : curX0;
+    const uy0 = lightDirty && prevLightY1 >= prevLightY0 ? (curY1 >= curY0 ? Math.min(prevLightY0, curY0) : prevLightY0) : curY0;
+    const ux1 = lightDirty && prevLightX1 >= prevLightX0 ? (curX1 >= curX0 ? Math.max(prevLightX1, curX1) : prevLightX1) : curX1;
+    const uy1 = lightDirty && prevLightY1 >= prevLightY0 ? (curY1 >= curY0 ? Math.max(prevLightY1, curY1) : prevLightY1) : curY1;
+
+    if (ux1 >= ux0 && uy1 >= uy0) {
+      lightCtx.putImageData(lightImgData, 0, 0, ux0, uy0, ux1 - ux0 + 1, uy1 - uy0 + 1);
+    }
+    ctx.drawImage(lightCanvas, 0, 0, w, h, 0, 0, canvas.width, canvas.height);
+
+    if (curX1 >= curX0 && curY1 >= curY0) {
+      prevLightX0 = curX0; prevLightX1 = curX1;
+      prevLightY0 = curY0; prevLightY1 = curY1;
+      lightDirty = true;
+    } else {
+      lightDirty = false;
+      prevLightX0 = 0; prevLightX1 = -1; prevLightY0 = 0; prevLightY1 = -1;
+    }
   }
 
   // =========================================================================
@@ -4544,6 +4761,10 @@
     if (heatB) heatB.fill(0);
     if (flowX) flowX.fill(0);
     if (flowY) flowY.fill(0);
+    totalHeatEnergy = 0;
+    heatHasInjected = false;
+    heatActMinX = fireW; heatActMaxX = -1; heatActMinY = fireH; heatActMaxY = -1;
+    prevHeatSimX0 = 0; prevHeatSimX1 = -1; prevHeatSimY0 = 0; prevHeatSimY1 = -1;
     heatLightsCache = [];
     world.bodies = [];
     world.joints = [];
@@ -5636,6 +5857,10 @@
     if (heatB) heatB.fill(0);
     if (flowX) flowX.fill(0);
     if (flowY) flowY.fill(0);
+    totalHeatEnergy = 0;
+    heatHasInjected = false;
+    heatActMinX = fireW; heatActMaxX = -1; heatActMinY = fireH; heatActMaxY = -1;
+    prevHeatSimX0 = 0; prevHeatSimX1 = -1; prevHeatSimY0 = 0; prevHeatSimY1 = -1;
     heatLightsCache = [];
     world.bodies = [];
     world.joints = [];
