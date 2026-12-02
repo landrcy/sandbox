@@ -3021,6 +3021,8 @@ window.Sprites = (() => {
         for (let i = 0; i < 12; i++) {
           ctx.fillStyle = "#ff5a66"; ctx.fillRect(6 + i, 6 + i, 2, 2); ctx.fillRect(17 - i, 6 + i, 2, 2);
         }
+      } else if (window.MegaSprites) {
+        window.MegaSprites.renderIcon(ctx, icon);
       }
     });
   }

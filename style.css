@@ -92,6 +92,61 @@ html, body {
   font-size: 14px;
 }
 
+.filter-bar {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+
+.tool-search {
+  width: 100%;
+  background: #14101a;
+  color: #f4ead8;
+  border: 2px solid #0d0912;
+  box-shadow: inset 0 2px 0 #09060d;
+  padding: 4px 7px;
+  font-family: inherit;
+  font-size: 11px;
+  outline: none;
+}
+
+.tool-search:focus {
+  border-color: #d9783e;
+}
+
+.tool-search::placeholder {
+  color: #7c6c8e;
+}
+
+.cat-tabs {
+  display: grid;
+  grid-template-columns: repeat(5, minmax(0, 1fr));
+  gap: 3px;
+}
+
+.cat-tab {
+  appearance: none;
+  background: #2b2234;
+  color: #b7a4c9;
+  border: 2px solid #0d0912;
+  padding: 3px 1px;
+  font-family: inherit;
+  font-size: 9px;
+  font-weight: 900;
+  letter-spacing: 0.4px;
+  cursor: pointer;
+}
+
+.cat-tab:hover {
+  background: #3d314a;
+  color: #ffe8c8;
+}
+
+.cat-tab.active {
+  background: #d9783e;
+  color: #1a0f16;
+}
+
 /* Scrollable Middle Area */
 #sidebar-scroll {
   flex: 1;

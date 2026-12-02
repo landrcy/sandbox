@@ -25,16 +25,36 @@
   const PIXEL_SCALE = 1.65;
   const FLOOR_HEIGHT = 22;
 
+  if (window.MegaCatalog) {
+    window.MegaCatalog.injectSidebarButtons();
+  }
+
   let world = null;
+  let megaPhys = null;
+  let megaPowers = null;
   let activeTool = "grab";
   let potVariant = "pot";
-  const PLACEABLE_TOOLS = new Set(["ball", "pot", "firepot", "balloon", "domino", "ragdoll", "slime", "crate", "iron", "tnt", "glass", "ice", "magnet", "sponge", "spring", "spinner", "bumper"]);
+  const PLACEABLE_TOOLS = new Set([
+    "ball", "pot", "firepot", "balloon", "domino", "ragdoll", "slime",
+    "crate", "iron", "tnt", "glass", "ice", "magnet", "sponge",
+    "spring", "spinner", "bumper",
+    ...(window.MegaCatalog ? window.MegaCatalog.PLACE_SET : []),
+  ]);
+  const AIM_TOOLS = new Set([
+    "fan", "portal", "cannon", "spikes",
+    ...(window.MegaCatalog ? window.MegaCatalog.AIM_SET : []),
+  ]);
+  const RMB_EXEMPT_TOOLS = new Set([
+    "water", "wind", "earth", "blackhole", "freeze", "laser",
+    ...(window.MegaCatalog ? window.MegaCatalog.RMB_EXEMPT_SET : []),
+  ]);
   let ballColor = "red";
   const BALL_COLORS = ["red", "cyan", "lime", "purple"];
   let nextBallColor = "red";
   let nextPipSeed = 0;
   let placeAngle = 0;
   let spinnerDir = 1;
+  let wheelDir = 1;
   let nextPortalColor = "orange";
   let aimDraft = null;
   let lampOn = true;
@@ -364,6 +384,29 @@
       };
       world.isWaterAt = (wx, wy) => isWaterNearWorld(wx, wy);
       world.onSteam = (wx, wy) => spawnSteamPuff(wx, wy);
+      if (window.MegaPowers) {
+        megaPowers = window.MegaPowers.createController({
+          getWorld: () => world,
+          getMegaPhysics: () => megaPhys,
+          spawnClassicClone: (type, cx, cy, src) => spawnObject(type, cx, cy, {
+            angle: src.angle,
+            color: src.color,
+            rockSeed: src.rockSeed,
+            pipSeed: src.pipSeed,
+            isMini: src.isMini,
+            spinDir: src.spinDir,
+            waterStored: src.waterStored,
+            pinned: src.pinned,
+          }),
+        });
+      }
+      if (window.MegaPhysics) {
+        megaPhys = window.MegaPhysics.install(world, {
+          spawnFirebolt: (fx, fy, vx, vy, power) => launchFireBolt(fx, fy, vx, vy, power),
+          addArcVisual: (x1, y1, x2, y2, dur, col) => megaPowers && megaPowers.addArcVisual(x1, y1, x2, y2, dur, col),
+          onNukeVisual: (nx, ny) => megaPowers && megaPowers.onNukeVisual(nx, ny),
+        });
+      }
       loadPreset("pyramid");
     } else {
       const oldFloor = world.floorY;
@@ -712,7 +755,7 @@
       const fh = fireCanvas.height;
       for (const b of world.bodies) {
         if (b.dead) continue;
-        if (b.type !== "ice" && b.type !== "tnt" && b.type !== "balloon") continue;
+        if (b.type !== "ice" && b.type !== "tnt" && b.type !== "balloon" && b.type !== "charcoal" && b.type !== "rocket" && b.type !== "oilbarrel" && b.type !== "nuke" && b.type !== "cluster" && b.type !== "plane") continue;
         const bx = Math.max(0, Math.min(fw - 1, Math.round(b.x)));
         const by = Math.max(0, Math.min(fh - 1, Math.round(b.y)));
         const hv = heatA[by * fw + bx];
@@ -720,6 +763,7 @@
           if (b.type === "ice") world.meltIce(b, (hv / 255) * 44 * dt);
           else if (b.type === "tnt") world.igniteTNT(b, 0.85);
           else if (b.type === "balloon") world.popBalloon(b);
+          else if (megaPhys) megaPhys.applyHeatContact(b, b.x, b.y);
         }
       }
     }
@@ -1150,6 +1194,33 @@
     const maxX = Math.min(wfW - 4, (world.width - 7) >> 1);
     const minY = 3;
     const maxY = Math.min(wfH - 2, (world.floorY - 1) >> 1);
+
+    // Run Mega Water hooks (Faucet pour, Drain suck, Magma->Obsidian cooling, Dry Ice->Ice freezing!)
+    if (megaPhys) {
+      megaPhys.stepMegaWater(dt, {
+        isWaterAt: (wx, wy) => isWaterNearWorld(wx, wy),
+        pourAt: (wx, wy, strength) => {
+          pourWaterAt(wx, wy, false);
+          if (strength > 0.04) pourWaterAt(wx + (Math.random() - 0.5) * 3, wy + 2, false);
+        },
+        drainAt: (wx, wy, rad, drainDt) => {
+          if (!hasWater) return;
+          const gxC = wx * 0.5, gyC = wy * 0.5, gr = rad * 0.5, gr2 = gr * gr;
+          const x0 = Math.max(minX, Math.floor(gxC - gr)), x1 = Math.min(maxX, Math.ceil(gxC + gr));
+          const y0 = Math.max(minY, Math.floor(gyC - gr)), y1 = Math.min(maxY, Math.ceil(gyC + gr));
+          const takeRate = Math.min(1, drainDt * 3.8);
+          for (let gy = y0; gy <= y1; gy++) {
+            const dy = gy + 0.5 - gyC, dy2 = dy * dy, ro = gy * wfW;
+            for (let gx = x0; gx <= x1; gx++) {
+              const dx = gx + 0.5 - gxC;
+              if (dx * dx + dy2 <= gr2 && waterMass[ro + gx] > 0) {
+                waterMass[ro + gx] = Math.max(0, waterMass[ro + gx] * (1 - takeRate) - 0.04 * drainDt);
+              }
+            }
+          }
+        },
+      });
+    }
 
     if (!hasWater && !isPouring) {
       if (pointer.inside) {
@@ -1629,21 +1700,26 @@
           b.sleepTimer = 0;
         }
         const buoy =
+          b.type === "duck" ? 2.25 :
           b.type === "balloon" ? 2.10 :
           b.type === "ball" ? 1.85 :
           b.type === "sponge" ? Math.max(0.75, 1.78 - ((b.waterStored || 0) / 18) * 0.95) :
           b.type === "crate" ? 1.58 :
+          b.type === "plane" ? 1.55 :
           b.type === "tnt" ? 1.48 :
-          b.type === "slime" ? 1.45 :
+          b.type === "slime" || b.type === "noteblock" ? 1.45 :
+          b.type === "charcoal" || b.type === "lantern" ? 1.38 :
+          b.type === "dryice" || b.type === "egg" ? 1.32 :
+          b.type === "potion" || b.type === "oilbarrel" ? 1.24 :
           b.type === "ice" ? 1.22 :
           (b.type === "rag_head" || b.type === "rag_torso" || b.type === "rag_arm" || b.type === "rag_leg") ? 1.18 :
           b.type === "domino" ? 1.12 :
           (b.type === "pot" || b.type === "firepot") ? 1.15 :
           b.type === "spring" ? 0.85 :
-          b.type === "glass" ? 0.62 :
-          b.type === "fan" ? 0.45 :
-          b.type === "rock" ? 0.40 :
-          b.type === "cannonball" ? 0.22 :
+          b.type === "glass" || b.type === "prism" ? 0.62 :
+          b.type === "fan" || b.type === "sandblock" || b.type === "geode" ? 0.44 :
+          b.type === "rock" || b.type === "magma" ? 0.38 :
+          b.type === "cannonball" || b.type === "anvil" || b.type === "obsidian" || b.type === "wreck_ball" || b.type === "nuke" ? 0.22 :
           (b.type === "iron" || b.type === "magnet" || b.type === "spikes" || b.type === "cannon") ? 0.30 : 1.15;
 
         if (grav > 0) {
@@ -3550,11 +3626,14 @@
 
     const maxDist = Math.hypot(world.width, world.height);
     const step = 2.0;
-    let curX = sx, curY = sy;
-    let dirX = ux, dirY = uy;
-    let lastMirror = null;
+    const queue = [{ x: sx, y: sy, dx: ux, dy: uy, bounce: 0, color: "#ff1a3e", core: "#ffdce4", lastMirror: null }];
+    let processed = 0;
 
-    for (let bounce = 0; bounce <= 4; bounce++) {
+    while (queue.length > 0 && processed < 16) {
+      processed++;
+      const ray = queue.shift();
+      let curX = ray.x, curY = ray.y;
+      let dirX = ray.dx, dirY = ray.dy;
       let hitX = curX, hitY = curY;
       let hitBody = null;
       let hitWater = false;
@@ -3568,7 +3647,7 @@
           break;
         }
         const b = world.findBodyAt(px, py);
-        if (b && !b.dead && !b.isSensor && b !== lastMirror) {
+        if (b && !b.dead && !b.isSensor && b !== ray.lastMirror) {
           hitX = px; hitY = py; hitBody = b;
           break;
         }
@@ -3579,33 +3658,65 @@
         hitX = px; hitY = py;
       }
 
-      laserSegments.push({ x1: curX, y1: curY, x2: hitX, y2: hitY, bounce });
-      laserHits.push({ x: hitX, y: hitY, mirror: !!(hitBody && (hitBody.type === "glass" || hitBody.type === "ice")) });
+      laserSegments.push({ x1: curX, y1: curY, x2: hitX, y2: hitY, bounce: ray.bounce, color: ray.color, core: ray.core });
+      const isMirror = !!(hitBody && (hitBody.type === "glass" || hitBody.type === "ice" || hitBody.type === "obsidian" || hitBody.type === "prism"));
+      laserHits.push({ x: hitX, y: hitY, mirror: isMirror, color: ray.color });
 
       if (hitWater) {
-        // Boil water into rising steam puffs!
         if (Math.random() < dt * 28) spawnSteamPuff(hitX, hitY - 2);
         const gx = Math.floor(hitX * 0.5), gy = Math.floor(hitY * 0.5);
         if (gx >= 3 && gx < wfW - 3 && gy >= 3 && gy < wfH - 2) {
           const idx = gy * wfW + gx;
           if (waterMass[idx] > 0.02) waterMass[idx] = Math.max(0, waterMass[idx] - 0.16 * dt);
         }
-        break;
+        continue;
       }
 
       if (hitBody) {
-        if (hitBody.type === "glass" || hitBody.type === "ice") {
-          // Real optical mirror reflection off Glass & Ice blocks!!
+        if (hitBody.type === "prism" && ray.bounce < 3) {
+          // Optical Rainbow Prism splits incoming Laser into 3 simultaneous Red, Green & Cyan beams!!
+          const baseAng = Math.atan2(dirY, dirX);
+          const splits = [
+            { da: -0.26, color: "#ff2450", core: "#ffdce4" },
+            { da: 0.0,   color: "#44ff6c", core: "#e4ffea" },
+            { da: 0.26,  color: "#32e8ff", core: "#e2fcff" },
+          ];
+          for (const sp of splits) {
+            const ndx = Math.cos(baseAng + sp.da);
+            const ndy = Math.sin(baseAng + sp.da);
+            queue.push({
+              x: hitBody.x + ndx * 16,
+              y: hitBody.y + ndy * 16,
+              dx: ndx,
+              dy: ndy,
+              bounce: ray.bounce + 1,
+              color: sp.color,
+              core: sp.core,
+              lastMirror: hitBody,
+            });
+          }
+          continue;
+        }
+
+        if ((hitBody.type === "glass" || hitBody.type === "ice" || hitBody.type === "obsidian") && ray.bounce < 4) {
+          // Real optical mirror reflection off Glass, Ice & Volcanic Obsidian!!
           if (hitBody.type === "ice") world.meltIce(hitBody, 18 * dt);
           const n = getBoxHitNormal(hitBody, hitX, hitY);
           const dot = dirX * n.nx + dirY * n.ny;
-          dirX = dirX - 2 * dot * n.nx;
-          dirY = dirY - 2 * dot * n.ny;
-          const dl = Math.hypot(dirX, dirY) || 1;
-          dirX /= dl; dirY /= dl;
-          curX = hitX + dirX * 2;
-          curY = hitY + dirY * 2;
-          lastMirror = hitBody;
+          let rdx = dirX - 2 * dot * n.nx;
+          let rdy = dirY - 2 * dot * n.ny;
+          const dl = Math.hypot(rdx, rdy) || 1;
+          rdx /= dl; rdy /= dl;
+          queue.push({
+            x: hitX + rdx * 2,
+            y: hitY + rdy * 2,
+            dx: rdx,
+            dy: rdy,
+            bounce: ray.bounce + 1,
+            color: ray.color,
+            core: ray.core,
+            lastMirror: hitBody,
+          });
           if (Math.random() < dt * 26) {
             world.particles.push({
               kind: "electric_spark",
@@ -3617,7 +3728,7 @@
           continue;
         }
 
-        // Intense ruby laser heating, burning, & photon push!
+        // Intense laser heating, burning, & photon push!
         if (hitBody.type === "crate") {
           world.igniteCrateAtWorld(hitBody, hitX, hitY);
         } else if (hitBody.type === "tnt") {
@@ -3632,6 +3743,10 @@
         } else if (hitBody.type === "pot" || hitBody.type === "firepot") {
           hitBody.hp -= 160 * dt;
           if (hitBody.hp <= 0) world.zapBody(hitBody, hitX, hitY, dirX, dirY, 0.9);
+        } else if (megaPhys) {
+          megaPhys.applyHeatContact(hitBody, hitX, hitY);
+          if (hitBody.type === "c4") megaPhys.detonateAllC4();
+          else if (hitBody.type === "noteblock") megaPhys.ringNoteBlock(hitBody, 220);
         }
         if (hitBody.invMass > 0 && !hitBody.pinned) {
           world.wakeBody(hitBody);
@@ -3652,7 +3767,6 @@
           size: 1,
         });
       }
-      break;
     }
 
     if (laserSfxCooldown <= 0) {
@@ -3666,11 +3780,13 @@
     if (laserSegments.length > 0) {
       ctx.save();
       for (const seg of laserSegments) {
-        drawPixelLine(seg.x1 - 1, seg.y1, seg.x2 - 1, seg.y2, "#ff1a3e");
-        drawPixelLine(seg.x1 + 1, seg.y1, seg.x2 + 1, seg.y2, "#ff1a3e");
-        drawPixelLine(seg.x1, seg.y1 - 1, seg.x2, seg.y2 - 1, "#ff1a3e");
-        drawPixelLine(seg.x1, seg.y1 + 1, seg.x2, seg.y2 + 1, "#ff1a3e");
-        drawPixelLine(seg.x1, seg.y1, seg.x2, seg.y2, "#ffdce4");
+        const col = seg.color || "#ff1a3e";
+        const core = seg.core || "#ffdce4";
+        drawPixelLine(seg.x1 - 1, seg.y1, seg.x2 - 1, seg.y2, col);
+        drawPixelLine(seg.x1 + 1, seg.y1, seg.x2 + 1, seg.y2, col);
+        drawPixelLine(seg.x1, seg.y1 - 1, seg.x2, seg.y2 - 1, col);
+        drawPixelLine(seg.x1, seg.y1 + 1, seg.x2, seg.y2 + 1, col);
+        drawPixelLine(seg.x1, seg.y1, seg.x2, seg.y2, core);
       }
       for (const h of laserHits) {
         const ix = Math.round(h.x), iy = Math.round(h.y);
@@ -3912,6 +4028,9 @@
 
     for (let i = 0; i < heatLightsCache.length; i++) {
       lights.push(heatLightsCache[i]);
+    }
+    if (megaPowers) {
+      megaPowers.collectLights(lights);
     }
 
     return lights;
@@ -4369,6 +4488,9 @@
         restitution: 0.34, friction: 0.86, waterStored: ws, ...extra,
       });
     }
+    if (megaPhys) {
+      return megaPhys.spawnMegaBody(type, x, y, extra);
+    }
     return null;
   }
 
@@ -4425,7 +4547,9 @@
     heatLightsCache = [];
     world.bodies = [];
     world.joints = [];
+    world.ropes = [];
     world.particles = [];
+    if (megaPowers) megaPowers.clear();
     const w = world.width;
     const fy = world.floorY;
 
@@ -4548,52 +4672,65 @@
     }
 
     const light = computeLightAt(b.x, b.y, lights);
-    if (b.type === "ball") {
-      Sprites.drawDitheredBall(ctx, b.x, b.y, b.r, b.squashX, b.squashY, b.squashAngle, b.color, light);
-    } else if (b.type === "pot" || b.type === "firepot") {
-      Sprites.drawLitPot(ctx, b.x, b.y, b.angle, b.damageStage, light, b.type === "firepot" && b.onFire, world.simTime);
-    } else if (b.type === "crate") {
-      Sprites.drawLitCrate(ctx, b.x, b.y, b.angle, b, light, world.simTime);
-    } else if (b.type === "iron") {
-      Sprites.drawLitIron(ctx, b.x, b.y, b.angle, light);
-    } else if (b.type === "rock") {
-      Sprites.drawLitRock(ctx, b.x, b.y, b.angle, b.damageStage, b.rockSeed, light);
-    } else if (b.type === "balloon") {
-      Sprites.drawLitBalloon(ctx, b.x, b.y, b.angle, b.color, light, world.simTime, b.vx);
-    } else if (b.type === "domino") {
-      Sprites.drawLitDomino(ctx, b.x, b.y, b.angle, b.pipSeed, light);
-    } else if (b.type === "tnt") {
-      Sprites.drawLitTNT(ctx, b.x, b.y, b.angle, b.fuseTimer, light, world.simTime);
-    } else if (b.type === "glass") {
-      Sprites.drawLitGlass(ctx, b.x, b.y, b.angle, b.damageStage, light);
-    } else if (b.type === "ice") {
-      Sprites.drawLitIce(ctx, b.x, b.y, b.angle, b.damageStage, light);
-    } else if (b.type === "magnet") {
-      Sprites.drawLitMagnet(ctx, b.x, b.y, b.angle, b.magBoostTimer > 0, light);
-    } else if (b.type === "slime") {
-      Sprites.drawLitSlime(ctx, b.x, b.y, b.w, b.h, b.angle, b.squashX, b.squashY, light, world.simTime);
-    } else if (b.type === "rag_head" || b.type === "rag_torso" || b.type === "rag_arm" || b.type === "rag_leg") {
-      Sprites.drawLitRagdollPart(ctx, b, light);
-    } else if (b.type === "fan") {
-      Sprites.drawLitFan(ctx, b.x, b.y, b.angle, b.fanTurboTimer > 0, light, world.simTime);
-    } else if (b.type === "portal") {
-      Sprites.drawLitPortal(ctx, b.x, b.y, b.angle, b.portalColor, world.simTime);
-    } else if (b.type === "conveyor") {
-      Sprites.drawLitConveyor(ctx, b.x, b.y, b.w, b.h, b.angle, b.turboTimer > 0, light, world.simTime);
-    } else if (b.type === "spinner") {
-      Sprites.drawLitSpinner(ctx, b.x, b.y, b.w, b.h, b.angle, b.turboTimer > 0, light);
-    } else if (b.type === "bumper") {
-      Sprites.drawLitBumper(ctx, b.x, b.y, b.r, b.bumperTimer, light);
-    } else if (b.type === "cannon") {
-      Sprites.drawLitCannon(ctx, b.x, b.y, b.angle, b.cannonRecoil, light);
-    } else if (b.type === "cannonball") {
-      Sprites.drawLitCannonball(ctx, b.x, b.y, b.r, light);
-    } else if (b.type === "spikes") {
-      Sprites.drawLitSpikes(ctx, b.x, b.y, b.angle, light);
-    } else if (b.type === "sponge") {
-      Sprites.drawLitSponge(ctx, b.x, b.y, b.angle, (b.waterStored || 0) / 18, light);
-    } else if (b.type === "spring") {
-      Sprites.drawLitSpring(ctx, b.x, b.y, b.angle, b.springTimer > 0, light);
+    if (window.MegaSprites && window.MegaSprites.hasRenderer(b.type)) {
+      window.MegaSprites.drawMegaBody(ctx, b, light, world.simTime);
+    } else {
+      const sc = b.sizeScale || 1;
+      const useScale = sc !== 1 && b.type !== "ball";
+      if (useScale) {
+        ctx.save();
+        ctx.translate(Math.round(b.x), Math.round(b.y));
+        ctx.scale(sc, sc);
+        ctx.translate(-Math.round(b.x), -Math.round(b.y));
+      }
+      if (b.type === "ball") {
+        Sprites.drawDitheredBall(ctx, b.x, b.y, b.r, b.squashX, b.squashY, b.squashAngle, b.color, light);
+      } else if (b.type === "pot" || b.type === "firepot") {
+        Sprites.drawLitPot(ctx, b.x, b.y, b.angle, b.damageStage, light, b.type === "firepot" && b.onFire, world.simTime);
+      } else if (b.type === "crate") {
+        Sprites.drawLitCrate(ctx, b.x, b.y, b.angle, b, light, world.simTime);
+      } else if (b.type === "iron") {
+        Sprites.drawLitIron(ctx, b.x, b.y, b.angle, light);
+      } else if (b.type === "rock") {
+        Sprites.drawLitRock(ctx, b.x, b.y, b.angle, b.damageStage, b.rockSeed, light);
+      } else if (b.type === "balloon") {
+        Sprites.drawLitBalloon(ctx, b.x, b.y, b.angle, b.color, light, world.simTime, b.vx);
+      } else if (b.type === "domino") {
+        Sprites.drawLitDomino(ctx, b.x, b.y, b.angle, b.pipSeed, light);
+      } else if (b.type === "tnt") {
+        Sprites.drawLitTNT(ctx, b.x, b.y, b.angle, b.fuseTimer, light, world.simTime);
+      } else if (b.type === "glass") {
+        Sprites.drawLitGlass(ctx, b.x, b.y, b.angle, b.damageStage, light);
+      } else if (b.type === "ice") {
+        Sprites.drawLitIce(ctx, b.x, b.y, b.angle, b.damageStage, light);
+      } else if (b.type === "magnet") {
+        Sprites.drawLitMagnet(ctx, b.x, b.y, b.angle, b.magBoostTimer > 0, light);
+      } else if (b.type === "slime") {
+        Sprites.drawLitSlime(ctx, b.x, b.y, b.w, b.h, b.angle, b.squashX, b.squashY, light, world.simTime);
+      } else if (b.type === "rag_head" || b.type === "rag_torso" || b.type === "rag_arm" || b.type === "rag_leg") {
+        Sprites.drawLitRagdollPart(ctx, b, light);
+      } else if (b.type === "fan") {
+        Sprites.drawLitFan(ctx, b.x, b.y, b.angle, b.fanTurboTimer > 0, light, world.simTime);
+      } else if (b.type === "portal") {
+        Sprites.drawLitPortal(ctx, b.x, b.y, b.angle, b.portalColor, world.simTime);
+      } else if (b.type === "conveyor") {
+        Sprites.drawLitConveyor(ctx, b.x, b.y, b.w, b.h, b.angle, b.turboTimer > 0, light, world.simTime);
+      } else if (b.type === "spinner") {
+        Sprites.drawLitSpinner(ctx, b.x, b.y, b.w, b.h, b.angle, b.turboTimer > 0, light);
+      } else if (b.type === "bumper") {
+        Sprites.drawLitBumper(ctx, b.x, b.y, b.r, b.bumperTimer, light);
+      } else if (b.type === "cannon") {
+        Sprites.drawLitCannon(ctx, b.x, b.y, b.angle, b.cannonRecoil, light);
+      } else if (b.type === "cannonball") {
+        Sprites.drawLitCannonball(ctx, b.x, b.y, b.r, light);
+      } else if (b.type === "spikes") {
+        Sprites.drawLitSpikes(ctx, b.x, b.y, b.angle, light);
+      } else if (b.type === "sponge") {
+        Sprites.drawLitSponge(ctx, b.x, b.y, b.angle, (b.waterStored || 0) / 18, light);
+      } else if (b.type === "spring") {
+        Sprites.drawLitSpring(ctx, b.x, b.y, b.angle, b.springTimer > 0, light);
+      }
+      if (useScale) ctx.restore();
     }
 
     if (b.frozenTimer > 0) {
@@ -4734,6 +4871,8 @@
       Sprites.drawLitCannon(ctx, x, y, angle, 0, previewLight);
     } else if (tool === "spikes") {
       Sprites.drawLitSpikes(ctx, x, y, angle, previewLight);
+    } else if (window.MegaSprites && window.MegaSprites.hasRenderer(tool)) {
+      window.MegaSprites.drawMegaBody(ctx, { type: tool, x, y, angle, id: 0 }, previewLight, world.simTime);
     }
     const dx = Math.cos(angle), dy = Math.sin(angle);
     const tipX = x + dx * 28, tipY = y + dy * 28;
@@ -4757,7 +4896,7 @@
       ctx.restore();
       return;
     }
-    if (activeTool === "fan" || activeTool === "portal" || activeTool === "cannon" || activeTool === "spikes") {
+    if (AIM_TOOLS.has(activeTool)) {
       if (pointer.down) return;
       const x = pointer.x, y = pointer.y;
       const light = computeLightAt(x, y, lights);
@@ -4770,12 +4909,14 @@
         Sprites.drawLitPortal(ctx, x, y, placeAngle, nextPortalColor, world.simTime);
       } else if (activeTool === "cannon") {
         Sprites.drawLitCannon(ctx, x, y, placeAngle, 0, previewLight);
-      } else {
+      } else if (activeTool === "spikes") {
         Sprites.drawLitSpikes(ctx, x, y, placeAngle, previewLight);
+      } else if (window.MegaSprites && window.MegaSprites.hasRenderer(activeTool)) {
+        window.MegaSprites.drawMegaBody(ctx, { type: activeTool, x, y, angle: placeAngle, id: 0 }, previewLight, world.simTime);
       }
       const dx = Math.cos(placeAngle), dy = Math.sin(placeAngle);
       const tipX = x + dx * 22, tipY = y + dy * 22;
-      const col = activeTool === "portal" ? (nextPortalColor === "orange" ? "#ffc236" : "#5ae8ff") : activeTool === "cannon" ? "#ff9848" : "#9ceeff";
+      const col = activeTool === "portal" ? (nextPortalColor === "orange" ? "#ffc236" : "#5ae8ff") : (activeTool === "cannon" || activeTool === "flamethrower" || activeTool === "rocket") ? "#ff9848" : "#9ceeff";
       drawPixelLine(x + dx * 10, y + dy * 10, tipX, tipY, col);
       drawPixelLine(tipX, tipY, tipX - Math.cos(placeAngle - 0.55) * 5, tipY - Math.sin(placeAngle - 0.55) * 5, "#ffffff");
       drawPixelLine(tipX, tipY, tipX - Math.cos(placeAngle + 0.55) * 5, tipY - Math.sin(placeAngle + 0.55) * 5, "#ffffff");
@@ -4889,6 +5030,8 @@
       Sprites.drawLitRagdollPart(ctx, { type: "rag_leg", x: x + 3.2, y: y + 11.5, angle: 0 }, previewLight);
     } else if (tool === "spring") {
       Sprites.drawLitSpring(ctx, x, y, 0, false, previewLight);
+    } else if (window.MegaSprites && window.MegaSprites.hasRenderer(tool)) {
+      window.MegaSprites.drawMegaBody(ctx, { type: tool, x, y, angle: 0, id: 0, onFire: tool === "lantern", turretOn: true, faucetOn: true }, previewLight, world.simTime);
     }
 
     // Crisp corner bracket reticle around hover preview bounds
@@ -4929,6 +5072,7 @@
     for (const b of world.bodies) {
       if (b.type === "ramp") renderBody(b, lights);
     }
+    if (megaPowers) megaPowers.renderChainsAndHalos(ctx, world.simTime);
     for (const b of world.bodies) {
       if (b.type !== "ramp") renderBody(b, lights);
     }
@@ -4948,6 +5092,7 @@
     renderEarth();
     renderBlackHole();
     renderLaser();
+    if (megaPowers) megaPowers.renderVFX(ctx, world.simTime);
     renderDragTether();
     renderRampDraft();
     renderAimDraft(lights);
@@ -5057,10 +5202,20 @@
     pointer.down = true;
     pointer.button = e.button;
 
-    if ((e.button === 2 && activeTool !== "water" && activeTool !== "wind" && activeTool !== "earth" && activeTool !== "blackhole" && activeTool !== "freeze" && activeTool !== "laser") || activeTool === "erase") {
+    if ((e.button === 2 && !RMB_EXEMPT_TOOLS.has(activeTool)) || activeTool === "erase") {
       eraseWaterNear(x, y, 16);
       const hit = world.findBodyAt(x, y);
       if (hit) world.removeBody(hit);
+      return;
+    }
+
+    if (e.button === 2 && activeTool === "c4" && megaPhys) {
+      megaPhys.detonateAllC4();
+      return;
+    }
+
+    if (megaPowers && megaPowers.isMegaPower(activeTool)) {
+      megaPowers.handlePointerDown(activeTool, x, y, e.button);
       return;
     }
 
@@ -5073,6 +5228,9 @@
       const hit = world.findBodyAt(x, y);
       if (hit && hit.type === "cannon" && hit.pinned) {
         world.fireCannon(hit, null);
+        return;
+      }
+      if (hit && megaPhys && megaPhys.handleGrabClick(hit)) {
         return;
       }
       if (hit && !hit.isStatic) {
@@ -5110,6 +5268,7 @@
         else if (hit.type === "balloon") world.popBalloon(hit);
         else if (hit.type === "ice") world.meltIce(hit, 28);
         else if (hit.type === "cannon") world.fireCannon(hit, null);
+        else if (megaPhys) megaPhys.applyHeatContact(hit, x, y);
       }
       return;
     }
@@ -5119,7 +5278,7 @@
       return;
     }
 
-    if (activeTool === "fan" || activeTool === "portal" || activeTool === "cannon" || activeTool === "spikes") {
+    if (AIM_TOOLS.has(activeTool)) {
       aimDraft = { tool: activeTool, x, y, angle: placeAngle, dragged: false };
       return;
     }
@@ -5210,11 +5369,13 @@
           ? { color: ballColor === "random" ? nextBallColor : ballColor }
           : activeTool === "domino"
             ? { pipSeed: nextPipSeed }
-            : {};
+            : activeTool === "wheel"
+              ? { driveDir: wheelDir }
+              : {};
       const created = spawnObject(activeTool, x, y, extra);
       if (activeTool === "ball" || activeTool === "balloon") nextBallColor = pickBallColor();
       if (activeTool === "domino") nextPipSeed = (nextPipSeed + 1) % 4;
-      if (created) {
+      if (created && !created.isStatic && !created.pinned && !created.pivotOnly) {
         startGrab(created, x, y);
       }
     }
@@ -5226,11 +5387,15 @@
     pointer.y = y;
     pointer.inside = true;
 
-    if (pointer.down && ((pointer.button === 2 && activeTool !== "water" && activeTool !== "wind" && activeTool !== "earth" && activeTool !== "blackhole" && activeTool !== "freeze" && activeTool !== "laser") || activeTool === "erase")) {
+    if (pointer.down && ((pointer.button === 2 && !RMB_EXEMPT_TOOLS.has(activeTool)) || activeTool === "erase")) {
       eraseWaterNear(x, y, 16);
       const hit = world.findBodyAt(x, y);
       if (hit) world.removeBody(hit);
       return;
+    }
+
+    if (megaPowers) {
+      megaPowers.handlePointerMove(x, y);
     }
 
     if (aimDraft) {
@@ -5261,6 +5426,9 @@
       releaseWhipFire(true);
     }
     pointer.down = false;
+    if (megaPowers) {
+      megaPowers.handlePointerUp(pointer.x, pointer.y);
+    }
     if (lightningAim && lightningAim.active) {
       const aim = lightningAim;
       lightningAim = null;
@@ -5311,7 +5479,7 @@
       e.preventDefault();
       rampThickness = Math.max(6, Math.min(24, rampThickness + (e.deltaY < 0 ? 2 : -2)));
       if (rampDraft) rampDraft.thickness = rampThickness;
-    } else if (activeTool === "fan" || activeTool === "portal" || activeTool === "cannon" || activeTool === "spikes") {
+    } else if (AIM_TOOLS.has(activeTool)) {
       e.preventDefault();
       const step = Math.PI / 12;
       placeAngle += e.deltaY < 0 ? -step : step;
@@ -5320,6 +5488,10 @@
       e.preventDefault();
       spinnerDir = -spinnerDir;
       Sfx.play("switch", 0.30, spinnerDir > 0 ? 1.15 : 0.90);
+    } else if (activeTool === "wheel") {
+      e.preventDefault();
+      wheelDir = -wheelDir;
+      Sfx.play("switch", 0.30, wheelDir > 0 ? 1.15 : 0.90);
     }
   }, { passive: false });
 
@@ -5412,6 +5584,12 @@
       if (b.type === "spinner") entry.spinDir = b.spinDir || 1;
       if (b.type === "sponge" && b.waterStored > 0) entry.waterStored = +b.waterStored.toFixed(2);
       if (b.type === "tnt" && b.fuseTimer > 0) entry.fuseTimer = +b.fuseTimer.toFixed(2);
+      if (b.sizeScale && Math.abs(b.sizeScale - 1) > 0.02) entry.sizeScale = +b.sizeScale.toFixed(3);
+      if (b.gravFlip) entry.gravFlip = true;
+      if (b.type === "wheel") entry.driveDir = b.driveDir || 1;
+      if (b.type === "faucet") entry.faucetOn = b.faucetOn !== false;
+      if (b.type === "turret") entry.turretOn = b.turretOn !== false;
+      if (b.type === "blackhole_gen") entry.orbRepel = !!b.orbRepel;
       if (b.type === "ramp" || b.type === "conveyor") {
         entry.w = +b.w.toFixed(2);
         entry.h = +b.h.toFixed(2);
@@ -5461,7 +5639,9 @@
     heatLightsCache = [];
     world.bodies = [];
     world.joints = [];
+    world.ropes = [];
     world.particles = [];
+    if (megaPowers) megaPowers.clear();
   }
 
   function loadSnapshot(snap) {
@@ -5504,6 +5684,12 @@
           waterStored: it.waterStored,
           pinned: it.pinned,
           fuseTimer: it.fuseTimer || 0,
+          sizeScale: it.sizeScale,
+          gravFlip: it.gravFlip,
+          driveDir: it.driveDir,
+          faucetOn: it.faucetOn,
+          turretOn: it.turretOn,
+          orbRepel: it.orbRepel,
         });
       }
       if (!b) continue;
@@ -5722,6 +5908,7 @@
       updateBlackHoleSystem(dt);
       updateFreezeSystem(dt);
       updateLaserSystem(dt);
+      if (megaPowers) megaPowers.step(dt);
       world.step(dt, dragState);
     }
 
@@ -5752,8 +5939,15 @@
       return lightningBolts.length;
     },
     getBodies() {
-      return world ? world.bodies.map((b) => ({ type: b.type, x: b.x, y: b.y, hp: b.hp, shockTimer: b.shockTimer, onFire: b.onFire })) : [];
+      return world ? world.bodies.map((b) => ({ type: b.type, x: b.x, y: b.y, hp: b.hp, shockTimer: b.shockTimer, onFire: b.onFire, sizeScale: b.sizeScale, gravFlip: b.gravFlip })) : [];
     },
+    getWorld: () => world,
+    getMegaPhysics: () => megaPhys,
+    getMegaPowers: () => megaPowers,
+    setTool: (t) => setTool(t),
+    spawnObject: (type, x, y, extra) => spawnObject(type, x, y, extra),
+    clearWorld: () => clearWorldState(),
+    getToolCount: () => document.querySelectorAll(".tool-btn").length,
   };
 
   Sprites.renderDockIcons();

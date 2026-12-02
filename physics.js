@@ -57,19 +57,21 @@ window.Physics = (() => {
 
   function createBody(opts) {
     const isStatic = !!opts.isStatic;
+    const pivotOnly = !!opts.pivotOnly;
     const shape = opts.shape || "box";
     const mass = isStatic ? 0 : (opts.mass || 1);
-    const invMass = isStatic ? 0 : 1 / mass;
+    const invMass = (isStatic || pivotOnly) ? 0 : 1 / mass;
 
     let inertia = 0;
-    if (!isStatic) {
+    if (!isStatic || pivotOnly) {
+      const mForI = opts.mass || 2.5;
       if (shape === "circle") {
         const r = opts.r || 12;
-        inertia = 0.5 * mass * r * r;
+        inertia = 0.5 * mForI * r * r;
       } else {
         const w = opts.w || 28;
         const h = opts.h || 28;
-        inertia = (mass * (w * w + h * h)) / 12;
+        inertia = (mForI * (w * w + h * h)) / 12;
       }
     }
 
@@ -89,6 +91,10 @@ window.Physics = (() => {
       r: opts.r || 11,
       w: opts.w || 28,
       h: opts.h || 28,
+      baseR: opts.baseR || opts.r || 11,
+      baseW: opts.baseW || opts.w || 28,
+      baseH: opts.baseH || opts.h || 28,
+      sizeScale: opts.sizeScale || 1,
       minX: 0,
       minY: 0,
       maxX: 0,
@@ -96,9 +102,10 @@ window.Physics = (() => {
       mass,
       invMass,
       inertia,
-      invInertia: isStatic || opts.lockRotation ? 0 : (inertia > 0 ? 1 / inertia : 0),
+      invInertia: (isStatic && !pivotOnly) || opts.lockRotation ? 0 : (inertia > 0 ? 1 / inertia : 0),
       lockRotation: !!opts.lockRotation,
       isStatic,
+      pivotOnly,
       pinned: false,
       sleeping: false,
       sleepTimer: 0,
@@ -140,6 +147,27 @@ window.Physics = (() => {
       isMini: !!opts.isMini,
       ragdollId: opts.ragdollId || 0,
       meltAccum: 0,
+      gravFlip: !!opts.gravFlip,
+      stasis: 0,
+      hoverY: opts.hoverY !== undefined ? opts.hoverY : (opts.y || 0),
+      driveDir: opts.driveDir !== undefined ? opts.driveDir : 1,
+      rocketLit: !!opts.rocketLit,
+      burnFuel: opts.burnFuel || 0,
+      turretOn: opts.turretOn !== undefined ? opts.turretOn : true,
+      aimAngle: opts.aimAngle || 0,
+      faucetOn: opts.faucetOn !== undefined ? opts.faucetOn : true,
+      orbRepel: !!opts.orbRepel,
+      trampDip: 0,
+      noteTimer: 0,
+      pistonExt: 0,
+      pistonPhase: opts.pistonPhase || 0,
+      flameJetTimer: 0,
+      ufoCrashed: false,
+      stickTarget: null,
+      stickOx: 0,
+      stickOy: 0,
+      stickAngOff: 0,
+      gyroSpin: opts.gyroSpin || 0,
       dead: false,
     };
 
@@ -431,6 +459,8 @@ window.Physics = (() => {
       onSteam: null,         // Callback (x, y) -> emit steam puff!
       magnetLinks: [],       // Active magnet->metal pull lines for rendering
       joints: [],            // Revolute pin joints (for Ragdoll Dummies!)
+      ropes: [],             // Steel chain / rope distance constraints (Chain Tool & Pendulums!)
+      megaHooks: null,       // Modular extension hooks registered by MegaPhysics
     };
     let nextRagdollId = 1;
 
@@ -526,8 +556,42 @@ window.Physics = (() => {
       } else {
         b.dead = true;
       }
+      world.ropes = world.ropes.filter((r) => (!r.a || !r.a.dead) && (!r.b || !r.b.dead));
       wakeNear(b.x, b.y, Math.max(b.w || 28, b.h || 28, (b.r || 12) * 2) + 46);
       world.bodies = world.bodies.filter((x) => x !== b && !x.dead);
+    }
+
+    function addRope(a, b, laX, laY, lbX, lbY, len, rigid = false) {
+      const rope = { a: a || null, b, laX, laY, lbX, lbY, len: Math.max(10, len), rigid: !!rigid };
+      world.ropes.push(rope);
+      if (a) wakeBody(a);
+      if (b) wakeBody(b);
+      return rope;
+    }
+
+    function resizeBody(b, mult) {
+      if (!b || b.dead || b.type === "portal" || b.type === "ramp" || b.type === "conveyor") return false;
+      const cur = b.sizeScale || 1;
+      const next = Math.max(0.45, Math.min(2.4, cur * mult));
+      if (Math.abs(next - cur) < 0.01) return false;
+      const ratio = next / cur;
+      b.sizeScale = next;
+      if (b.shape === "circle") {
+        b.r = b.baseR * next;
+      } else {
+        b.w = b.baseW * next;
+        b.h = b.baseH * next;
+        b._vX = NaN; // Invalidate cached box vertices
+      }
+      if (!b.isStatic && b.mass > 0) {
+        b.mass *= ratio * ratio;
+        b.invMass = (b.pinned || b.pivotOnly) ? 0 : 1 / b.mass;
+        if (b.shape === "circle") b.inertia = 0.5 * b.mass * b.r * b.r;
+        else b.inertia = (b.mass * (b.w * b.w + b.h * b.h)) / 12;
+        b.invInertia = (b.pinned && !b.pivotOnly) || b.lockRotation ? 0 : (b.inertia > 0 ? 1 / b.inertia : 0);
+      }
+      wakeBody(b);
+      return true;
     }
 
     function spawnRagdoll(x, y) {
@@ -612,6 +676,13 @@ window.Physics = (() => {
       } else if (b.type === "tnt" && b.fuseTimer > 0) {
         b.fuseTimer = 0;
         if (world.onSteam) world.onSteam(b.x, b.y - 12);
+      } else if ((b.type === "charcoal" || b.type === "plane" || b.type === "lantern") && b.onFire) {
+        b.onFire = false;
+        b.burnFuel = 0;
+        if (world.onSteam) world.onSteam(b.x, b.y - 8);
+      } else if (b.type === "rocket" && b.rocketLit) {
+        b.rocketLit = false;
+        if (world.onSteam) world.onSteam(b.x, b.y - 8);
       }
     }
 
@@ -1778,6 +1849,9 @@ window.Physics = (() => {
             igniteCrateAtWorld(b, edgeX + (Math.random() - 0.5) * 8, edgeY + (Math.random() - 0.5) * 8);
           }
         }
+        if (world.megaHooks && world.megaHooks.onBlast) {
+          world.megaHooks.onBlast(b, dist, blastR, nx, ny, 1.0);
+        }
       }
 
       // Blast nearby floor shards flying too!
@@ -1837,6 +1911,9 @@ window.Physics = (() => {
         } else if (b.type === "sponge" && b.waterStored > 0) {
           b.waterStored = Math.max(0, b.waterStored - 6 * dt);
           if (world.onSteam && Math.random() < dt * 16) world.onSteam(b.x + (Math.random() - 0.5) * 12, b.y - 8);
+        }
+        if (world.megaHooks && world.megaHooks.onFireHit) {
+          world.megaHooks.onFireHit(b, px, py, dt);
         }
 
         if (b.invMass > 0 && gustSpeed > 25) {
@@ -1991,6 +2068,9 @@ window.Physics = (() => {
         p.vx += (Math.random() - 0.5) * 145 * distFactor * power;
         if (p.omega !== undefined) p.omega += (Math.random() - 0.5) * 14 * distFactor;
       }
+      if (world.megaHooks && world.megaHooks.onEarthquake) {
+        world.megaHooks.onEarthquake(epicenterX, power);
+      }
     }
 
     function applyGravityWell(cx, cy, radius, strength, dt, isRepel = false) {
@@ -2070,7 +2150,10 @@ window.Physics = (() => {
       const aHitsStatic = b.invMass === 0;
       const bHitsStatic = a.invMass === 0;
 
-      const cushioned = a.type === "slime" || b.type === "slime";
+      const cushioned =
+        a.type === "slime" || b.type === "slime" ||
+        a.type === "trampoline" || b.type === "trampoline" ||
+        a.type === "honey" || b.type === "honey";
       const bumperSoft = (a.type === "bumper" || b.type === "bumper") && impactSpeed < 390;
       if (cushioned) {
         const vol = impactVol(impactSpeed, 42, 380, 0.58);
@@ -2234,6 +2317,9 @@ window.Physics = (() => {
       if (b.type === "ball" || b.type === "slime") triggerBallSquash(b, -nx, -ny, impactSpeed);
 
       playPairImpactAudio(a, b, impactSpeed, totalImpulse, nx, ny, contacts);
+      if (world.megaHooks && world.megaHooks.onContact) {
+        world.megaHooks.onContact(a, b, nx, ny, impactSpeed, totalImpulse, contacts);
+      }
     }
 
     function collectBoundaryManifolds(b, list) {
@@ -2473,17 +2559,22 @@ window.Physics = (() => {
             b.omega = (b.spinDir || 1) * (b.turboTimer > 0 ? 5.2 : 2.6);
             b.angle += b.omega * sdt;
             wakeNear(b.x, b.y, 44);
+          } else if (b.stasis > 0) {
+            // Time-Freeze Stasis Bubble: body suspended cleanly in mid-air!
+            b.preVx = 0; b.preVy = 0; b.preOmega = 0;
+          } else if (b.pivotOnly) {
+            b.omega *= angDrag;
+            b.preVx = 0; b.preVy = 0; b.preOmega = b.omega;
           } else if (b.invMass > 0 && !b.sleeping) {
             b.grounded = false;
-            if (b.type === "balloon") {
-              // Helium balloon floats playfully upward against gravity with light air damping!
-              b.vy -= world.gravity * 0.54 * sdt;
+            if (b.type === "balloon" || b.gravFlip) {
+              // Helium balloon or Anti-Grav brushed object floats smoothly upward!
+              b.vy -= world.gravity * (b.type === "balloon" ? 0.54 : 0.48) * sdt;
               const bDrag = Math.pow(0.991, sdt * 60);
               b.vx *= bDrag;
               b.vy *= bDrag;
               b.omega *= angDrag;
-              // Gently self-right balloons upright
-              b.omega -= b.angle * 3.8 * sdt;
+              if (b.type === "balloon") b.omega -= b.angle * 3.8 * sdt;
             } else {
               b.vy += world.gravity * sdt;
               b.vx *= linDrag;
@@ -2520,7 +2611,7 @@ window.Physics = (() => {
         for (let i = 0; i < n; i++) {
           const a = bodies[i];
           if (a.dead || a.isSensor) continue;
-          const aInactive = (a.invMass === 0 && a.type !== "spinner") || a.sleeping;
+          const aInactive = (a.invMass === 0 && a.type !== "spinner" && !a.pivotOnly) || a.sleeping;
 
           stampCounter++;
           if (stampCounter >= 1000000000) {
@@ -2548,7 +2639,7 @@ window.Physics = (() => {
                 const b = bodies[j];
                 if (b.dead || b.isSensor) continue;
                 if (a.ragdollId && a.ragdollId === b.ragdollId) continue;
-                const bInactive = (b.invMass === 0 && b.type !== "spinner") || b.sleeping;
+                const bInactive = (b.invMass === 0 && b.type !== "spinner" && !b.pivotOnly) || b.sleeping;
                 if (aInactive && bInactive) continue;
 
                 // Fast AABB rejection before SAT narrowphase
@@ -2597,7 +2688,7 @@ window.Physics = (() => {
         const wallManifolds = [];
         for (let i = 0; i < n; i++) {
           const b = bodies[i];
-          if (!b.sleeping) collectBoundaryManifolds(b, wallManifolds);
+          if (!b.sleeping && b.stasis <= 0) collectBoundaryManifolds(b, wallManifolds);
         }
         for (const wm of wallManifolds) {
           if (wm.ny < -0.5) wm.b.grounded = true;
@@ -2617,12 +2708,12 @@ window.Physics = (() => {
         for (let iter = 0; iter < solverIters; iter++) {
           for (const pm of pairManifolds) {
             const { a, b, nx, ny, contacts, e, mu } = pm;
-            const aInvM = a.sleeping ? 0 : a.invMass;
-            const bInvM = b.sleeping ? 0 : b.invMass;
-            const aInvI = a.sleeping ? 0 : a.invInertia;
-            const bInvI = b.sleeping ? 0 : b.invInertia;
+            const aInvM = (a.sleeping || a.stasis > 0) ? 0 : a.invMass;
+            const bInvM = (b.sleeping || b.stasis > 0) ? 0 : b.invMass;
+            const aInvI = (a.sleeping || a.stasis > 0) ? 0 : a.invInertia;
+            const bInvI = (b.sleeping || b.stasis > 0) ? 0 : b.invInertia;
             const invMassSum = aInvM + bInvM;
-            if (invMassSum === 0) continue;
+            if (invMassSum === 0 && aInvI + bInvI === 0) continue;
 
             for (const cp of contacts) {
               const rAx = cp.x - a.x, rAy = cp.y - a.y;
@@ -2748,11 +2839,67 @@ window.Physics = (() => {
             a.omega += jw * (aInvI / Math.max(1e-6, aInvI + bInvI));
             b.omega -= jw * (bInvI / Math.max(1e-6, aInvI + bInvI));
           }
+
+          // Steel Chain / Rope / Pendulum distance constraints!
+          for (let ri = 0; ri < world.ropes.length; ri++) {
+            const rp = world.ropes[ri];
+            const a = rp.a;
+            const b = rp.b;
+            if ((a && a.dead) || !b || b.dead) continue;
+            const aInvM = (!a || a.sleeping || a.stasis > 0) ? 0 : a.invMass;
+            const bInvM = (b.sleeping || b.stasis > 0) ? 0 : b.invMass;
+            const aInvI = (!a || a.sleeping || a.stasis > 0) ? 0 : a.invInertia;
+            const bInvI = (b.sleeping || b.stasis > 0) ? 0 : b.invInertia;
+            if (aInvM + bInvM === 0) continue;
+
+            let pAx = rp.laX, pAy = rp.laY, rAx = 0, rAy = 0, aVx = 0, aVy = 0;
+            if (a) {
+              const ca = Math.cos(a.angle), sa = Math.sin(a.angle);
+              rAx = rp.laX * ca - rp.laY * sa;
+              rAy = rp.laX * sa + rp.laY * ca;
+              pAx = a.x + rAx; pAy = a.y + rAy;
+              aVx = a.vx - a.omega * rAy;
+              aVy = a.vy + a.omega * rAx;
+            }
+            const cb = Math.cos(b.angle), sb = Math.sin(b.angle);
+            const rBx = rp.lbX * cb - rp.lbY * sb;
+            const rBy = rp.lbX * sb + rp.lbY * cb;
+            const pBx = b.x + rBx, pBy = b.y + rBy;
+            const dx = pBx - pAx, dy = pBy - pAy;
+            const dist = Math.hypot(dx, dy);
+            if (dist < 0.001) continue;
+            if (!rp.rigid && dist <= rp.len) continue; // Slack chain!
+            const nx = dx / dist, ny = dy / dist;
+            const bVx = b.vx - b.omega * rBy;
+            const bVy = b.vy + b.omega * rBx;
+            const vn = (bVx - aVx) * nx + (bVy - aVy) * ny;
+            const err = dist - rp.len;
+            const bias = (0.30 / sdt) * err;
+            const rAC = rAx * ny - rAy * nx;
+            const rBC = rBx * ny - rBy * nx;
+            const k = aInvM + bInvM + rAC * rAC * aInvI + rBC * rBC * bInvI;
+            let j = k > 0 ? -(vn + bias) / k : 0;
+            if (!rp.rigid && j > 0) j = 0; // Rope only pulls inward, never pushes!
+            const px = j * nx, py = j * ny;
+            if (a && aInvM > 0) {
+              a.vx -= px * aInvM; a.vy -= py * aInvM;
+              a.omega -= (rAx * py - rAy * px) * aInvI;
+            }
+            if (bInvM > 0) {
+              b.vx += px * bInvM; b.vy += py * bInvM;
+              b.omega += (rBx * py - rBy * px) * bInvI;
+            }
+          }
         }
 
         for (let i = 0; i < n; i++) {
           const b = bodies[i];
-          if (b.invMass === 0 || b.dead || b.sleeping) continue;
+          if (b.dead || b.sleeping || b.stasis > 0) continue;
+          if (b.pivotOnly) {
+            b.angle += b.omega * sdt;
+            continue;
+          }
+          if (b.invMass === 0) continue;
           if (b.shape === "box" && Math.hypot(b.vx, b.vy) < 4.5 && Math.abs(b.omega) < 0.08) {
             b.vx *= restLinDamp;
             b.vy *= restLinDamp;
@@ -2834,6 +2981,9 @@ window.Physics = (() => {
               if (vol > 0.02) Sfx.play("wood", vol, 0.92 + Math.random() * 0.16);
             }
           }
+          if (!b.dead && world.megaHooks && world.megaHooks.onWallHit) {
+            world.megaHooks.onWallHit(b, wm, totalJ, cx, cy);
+          }
         }
       }
 
@@ -2884,6 +3034,9 @@ window.Physics = (() => {
         }
         if (b.portalCooldown > 0) {
           b.portalCooldown = Math.max(0, b.portalCooldown - dt);
+        }
+        if (b.stasis > 0) {
+          b.stasis = Math.max(0, b.stasis - dt);
         }
 
         // Lit TNT fuse countdown (water extinguishes the fuse with steam!)
@@ -2958,9 +3111,21 @@ window.Physics = (() => {
             !(dragState && dragState.body === b) &&
             b.shockTimer <= 0 &&
             b.springTimer <= 0 &&
+            b.stasis <= 0 &&
+            !b.pivotOnly &&
+            !b.gravFlip &&
+            !b.rocketLit &&
+            !b.stickTarget &&
             (b.fuseTimer || 0) <= 0 &&
             (b.magBoostTimer || 0) <= 0 &&
             b.type !== "fan" &&
+            b.type !== "wheel" &&
+            b.type !== "ufo" &&
+            b.type !== "gyro" &&
+            b.type !== "plane" &&
+            b.type !== "magma" &&
+            b.type !== "dryice" &&
+            !(b.type === "charcoal" && b.onFire) &&
             (b.burningCount || 0) === 0 &&
             dispX < 0.22 &&
             dispY < 0.22 &&
@@ -3028,7 +3193,12 @@ window.Physics = (() => {
           for (let j = 0; j < world.bodies.length; j++) {
             const other = world.bodies[j];
             if (other === mag || other.dead) continue;
-            if (other.type !== "iron" && other.type !== "spring" && other.type !== "magnet") continue;
+            if (
+              other.type !== "iron" && other.type !== "spring" && other.type !== "magnet" &&
+              other.type !== "anvil" && other.type !== "wreck_ball" && other.type !== "oilbarrel" &&
+              other.type !== "battery" && other.type !== "nuke" && other.type !== "cluster" &&
+              other.type !== "gyro" && other.type !== "lantern" && other.type !== "ufo"
+            ) continue;
             // Avoid double-applying magnet<->magnet pairs
             if (other.type === "magnet" && other.id < mag.id) continue;
 
@@ -3256,9 +3426,14 @@ window.Physics = (() => {
         }
       }
 
+      if (world.megaHooks && world.megaHooks.onStep) {
+        world.megaHooks.onStep(dt, dragState);
+      }
+
       if (world.bodies.some((b) => b.dead)) {
         world.bodies = world.bodies.filter((b) => !b.dead);
         world.joints = world.joints.filter((j) => !j.a.dead && !j.b.dead);
+        world.ropes = world.ropes.filter((r) => (!r.a || !r.a.dead) && r.b && !r.b.dead);
       }
 
       // Step split pot shards (including FLAMING shards from broken Fire Pots!) & fire sparks
@@ -3449,6 +3624,9 @@ window.Physics = (() => {
       } else if (b.type === "iron") {
         Sfx.play("iron", 0.45, 1.55 + Math.random() * 0.25);
       }
+      if (!b.dead && world.megaHooks && world.megaHooks.onZap) {
+        world.megaHooks.onZap(b, hitX, hitY, dirX, dirY, power);
+      }
     }
 
     function findBodyAt(x, y) {
@@ -3460,6 +3638,8 @@ window.Physics = (() => {
 
     world.addBody = addBody;
     world.removeBody = removeBody;
+    world.addRope = addRope;
+    world.resizeBody = resizeBody;
     world.step = step;
     world.findBodyAt = findBodyAt;
     world.setPinned = setPinned;
@@ -3483,6 +3663,33 @@ window.Physics = (() => {
     world.wakeAll = wakeAll;
     world.wakeNear = wakeNear;
     world.getAwakeCount = () => lastAwakeCount;
+    world._internal = {
+      damagePot,
+      damageCrate,
+      damageGlass,
+      damageIce,
+      damageRock,
+      computeBreakMomentum,
+      pushShardParticle,
+      impactVol,
+      detonateTNT,
+      igniteTNT,
+      popBalloon,
+      splitSlime,
+      meltIce,
+      freezeBody,
+      squeezeSponge,
+      fireCannon,
+      wakeBody,
+      wakeAll,
+      wakeNear,
+      addBody,
+      removeBody,
+      setPinned,
+      igniteCrateAtWorld,
+      triggerBallSquash,
+      extinguishBody,
+    };
     return world;
   }
 

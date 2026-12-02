@@ -14,17 +14,27 @@
           <span class="brand-dot"></span>
           <h1>PIXEL TOYBOX</h1>
         </div>
-        <div class="stat-pill" title="Chiseled pots smashed">
+        <div class="stat-pill" title="Objects smashed">
           <span class="stat-label">SMASHED</span>
           <span id="smash-count" class="stat-val">0</span>
+        </div>
+        <div class="filter-bar">
+          <input id="tool-search" class="tool-search" type="text" placeholder="Search 80 tools..." autocomplete="off" spellcheck="false" />
+          <div class="cat-tabs">
+            <button class="cat-tab active" data-cat="all">ALL</button>
+            <button class="cat-tab" data-cat="objects">OBJ</button>
+            <button class="cat-tab" data-cat="blocks">BLK</button>
+            <button class="cat-tab" data-cat="structures">STR</button>
+            <button class="cat-tab" data-cat="powers">PWR</button>
+          </div>
         </div>
       </div>
 
       <div id="sidebar-scroll">
         <!-- SECTION: OBJECTS -->
-        <div class="sidebar-section">
-          <div class="section-title">OBJECTS</div>
-          <div class="tool-grid">
+        <div class="sidebar-section" data-sec="objects">
+          <div class="section-title">OBJECTS (18)</div>
+          <div class="tool-grid" id="grid-objects">
             <button class="tool-btn" data-tool="ball" title="Click &amp; drag to place bouncy ball (2)">
               <canvas class="tool-icon" width="24" height="24" data-icon="ball"></canvas>
               <span>Ball</span>
@@ -68,9 +78,9 @@
         </div>
 
         <!-- SECTION: BLOCKS -->
-        <div class="sidebar-section">
-          <div class="section-title">BLOCKS</div>
-          <div class="tool-grid">
+        <div class="sidebar-section" data-sec="blocks">
+          <div class="section-title">BLOCKS (20)</div>
+          <div class="tool-grid" id="grid-blocks">
             <button class="tool-btn" data-tool="crate" title="Click &amp; drag to place sturdy flammable wooden crate (6)">
               <canvas class="tool-icon" width="24" height="24" data-icon="crate"></canvas>
               <span>Crate</span>
@@ -115,9 +125,9 @@
         </div>
 
         <!-- SECTION: STRUCTURES -->
-        <div class="sidebar-section">
-          <div class="section-title">STRUCTURES</div>
-          <div class="tool-grid">
+        <div class="sidebar-section" data-sec="structures">
+          <div class="section-title">STRUCTURES (22)</div>
+          <div class="tool-grid" id="grid-structures">
             <button class="tool-btn" data-tool="ramp" title="Click, drag &amp; release to build a static wooden ramp (9)">
               <canvas class="tool-icon" width="24" height="24" data-icon="ramp"></canvas>
               <span>Ramp</span>
@@ -162,9 +172,9 @@
         </div>
 
         <!-- SECTION: POWERS -->
-        <div class="sidebar-section">
-          <div class="section-title">POWERS</div>
-          <div class="tool-grid">
+        <div class="sidebar-section" data-sec="powers">
+          <div class="section-title">POWERS (20)</div>
+          <div class="tool-grid" id="grid-powers">
             <button class="tool-btn" data-tool="fireball" title="Click &amp; hold to unleash fire — whip &amp; slow down or release to throw firebolts! (5)">
               <canvas class="tool-icon" width="24" height="24" data-icon="fireball"></canvas>
               <span>Fireball</span>
@@ -200,7 +210,7 @@
               <span>Freeze</span>
               <kbd>Z</kbd>
             </button>
-            <button class="tool-btn" data-tool="laser" title="Click &amp; drag to sweep a continuous ruby Laser beam! Reflects off Glass &amp; Ice, burns crates, boils water &amp; lights TNT! (A)">
+            <button class="tool-btn" data-tool="laser" title="Click &amp; drag to sweep a continuous ruby Laser beam! Reflects off Glass, Ice &amp; Obsidian, splits 3-way through Prism, burns crates, boils water &amp; lights TNT! (A)">
               <canvas class="tool-icon" width="24" height="24" data-icon="laser"></canvas>
               <span>Laser</span>
               <kbd>A</kbd>
@@ -246,14 +256,21 @@
     <main id="stage-wrap">
       <canvas id="game"></canvas>
       <div id="hint-banner">
-        <kbd>K</kbd> Conveyor · <kbd>J</kbd> Spinner · <kbd>U</kbd> Bumper · <kbd>Y</kbd> Cannon · <kbd>[</kbd> Spikes · <kbd>]</kbd> Sponge · <kbd>O</kbd> Portal · <kbd>F</kbd> pin
+        80 Tools · Search/Filter left · Prism splits Laser · C4 <kbd>RMB</kbd> detonates · Chain links anything · <kbd>F</kbd> pin
       </div>
     </main>
   </div>
 
   <script src="sfx.js"></script>
+  <script src="mega_catalog.js"></script>
   <script src="sprites.js"></script>
+  <script src="mega_sprites.js"></script>
+  <script src="mega_sprites_objects.js"></script>
+  <script src="mega_sprites_blocks.js"></script>
+  <script src="mega_sprites_structures.js"></script>
   <script src="physics.js"></script>
+  <script src="mega_physics.js"></script>
+  <script src="mega_powers.js"></script>
   <script src="game.js"></script>
 </body>
 </html>
